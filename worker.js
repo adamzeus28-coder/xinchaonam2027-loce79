@@ -1,34 +1,25 @@
 /**
- * ZEUSS TAIXIU ENSEMBLE · Cloudflare Worker (TỔNG)
- * Routes:
- *   GET  /                  → redirect /ui
- *   GET  /ui                → HTML game + dự đoán
- *   GET  /predict           → JSON dự đoán
- *   GET  /history           → 50 phiên gần nhất
- *   GET  /doisoat           → lịch sử đối soát ✅❌
- *   GET  /health            → trạng thái
- *   POST /admin/reset       → xóa hết (cần X-Admin-Key)
+ * ZEUSS TAIXIU ENSEMBLE v2 · Cloudflare Worker (TỔNG NÂNG CẤP)
+ * - 12 Strategies + Bayesian Markov + Gap Rhythm + Entropy + Drift Trend + Anti-Streak
+ * - Adaptive weighting theo accuracy gần đây
+ * - Confidence calibration chống overfit
+ * - UI xúc xắc 3D CSS
  */
 
 const BASE = 'https://wtxmd52.tele68.com/v1/txmd5/sessions';
 const AT = '925d326ab77116c2a46aa6dcce315fc5';
 const JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjZXNzIiwibmlja05hbWUiOiJraW1kYXllIiwiYWNjZXNzVG9rZW4iOiI5MjVkMzI2YWI3NzExNmMyYTQ2YWE2ZGNjZTMxNWZjNSIsImlzTG9naW4iOnRydWUsIm1vbmV5IjowLCJpZCI6Ijg3NzQ1MTAiLCJ1c2VybmFtZSI6ImtpbW5ldHZjIiwiaWF0IjoxNzk4NDMyMzEwLCJleHAiOjE3OTg0NjExMTB9.xnhDFJUdCqDmzIHJZLjmghFylZA-EDtv9tZXaI05vhQ';
 
-const HISTORY_KEY = 'tx:ensemble_history';
-const DOI_SOAT_KEY = 'tx:ensemble_doisoat';
-const PENDING_KEY = 'tx:ensemble_pending';
-const HISTORY_MAX = 300;
-const DOI_SOAT_MAX = 30;
+const HISTORY_KEY = 'tx:ensemble_history_v2';
+const DOI_SOAT_KEY = 'tx:ensemble_doisoat_v2';
+const PENDING_KEY = 'tx:ensemble_pending_v2';
+const HISTORY_MAX = 500;
+const DOI_SOAT_MAX = 50;
 const TAI = 'TAI', XIU = 'XIU';
 
 const mem = {
-  history: [],
-  doiSoat: [],
-  pending: null,
-  loaded: false,
-  cache: { t: 0, data: null },
-  lastErr: null,
-  offlineMode: false
+  history: [], doiSoat: [], pending: null, loaded: false,
+  cache: { t: 0, data: null }, lastErr: null, offlineMode: false
 };
 
 /* ============ HELPERS ============ */
@@ -58,15 +49,33 @@ function objRound(obj, digits) {
   for (const [k, v] of Object.entries(obj)) out[k] = Math.round(v * f) / f;
   return out;
 }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
-/* ============ 8 STRATEGIES ============ */
+/* ============ 12 STRATEGIES ============ */
 class Strategy {
-  constructor(name) { this.name = name; }
+  constructor(name) { this.name = name; this.recentHits = []; this.recentTotal = 0; }
   update(side) {}
-  predict() { return { side: TAI, prob: 0.5 }; }
+  predict() { return { side: TAI, prob: 0.5, weight: 1 }; }
+  recordHit(isHit) {
+    this.recentHits.push(isHit ? 1 : 0);
+    if (this.recentHits.length > 50) this.recentHits.shift();
+    this.recentTotal++;
+  }
+  getRecentAccuracy() {
+    if (this.recentHits.length < 5) return null;
+    return this.recentHits.reduce((a, b) => a + b, 0) / this.recentHits.length;
+  }
 }
-class MarkovN extends Strategy {
-  constructor(order) { super('markov' + order); this.order = order; this.hist = []; this.table = new Map(); }
+
+/* 1-3. Bayesian Markov (order 1,2,3) */
+class BayesianMarkov extends Strategy {
+  constructor(order, prior = 1) {
+    super('bayes_markov' + order);
+    this.order = order;
+    this.prior = prior;
+    this.hist = [];
+    this.table = new Map();
+  }
   update(side) {
     if (this.hist.length === this.order) {
       const key = this.hist.join('|');
@@ -78,40 +87,54 @@ class MarkovN extends Strategy {
     if (this.hist.length > this.order) this.hist.shift();
   }
   predict() {
-    if (this.hist.length < this.order) return { side: TAI, prob: 0.5 };
+    if (this.hist.length < this.order) return { side: TAI, prob: 0.5, weight: 1 };
     const key = this.hist.join('|');
-    const c = this.table.get(key);
-    if (!c) return { side: TAI, prob: 0.5 };
+    const c = this.table.get(key) || { T: 0, X: 0 };
     const total = c.T + c.X;
-    const pTai = total ? c.T / total : 0.5;
-    return pTai >= 0.5 ? { side: TAI, prob: pTai } : { side: XIU, prob: 1 - pTai };
+    // Bayesian smoothing với prior
+    const pTai = (c.T + this.prior) / (total + 2 * this.prior);
+    return pTai >= 0.5 ? { side: TAI, prob: pTai, weight: 1 } : { side: XIU, prob: 1 - pTai, weight: 1 };
   }
 }
-class StreakStrategy extends Strategy {
-  constructor(follow) { super(follow ? 'streak_follow' : 'streak_break'); this.follow = follow; this.last = null; this.run = 0; }
+
+/* 4. Streak Follow (bệt) */
+class StreakFollow extends Strategy {
+  constructor() { super('streak_follow'); this.last = null; this.run = 0; }
   update(side) { if (side === this.last) this.run++; else { this.last = side; this.run = 1; } }
   predict() {
-    if (this.last === null) return { side: TAI, prob: 0.5 };
-    if (this.run >= 3) {
-      if (this.follow) return { side: this.last, prob: 0.6 };
-      return { side: this.last === TAI ? XIU : TAI, prob: 0.55 };
-    }
-    if (this.follow) return { side: this.last === TAI ? XIU : TAI, prob: 0.52 };
-    return { side: this.last, prob: 0.52 };
+    if (this.last === null) return { side: TAI, prob: 0.5, weight: 1 };
+    if (this.run >= 4) return { side: this.last, prob: clamp(0.5 + this.run * 0.04, 0.5, 0.75), weight: 1.5 };
+    if (this.run === 3) return { side: this.last, prob: 0.58, weight: 1.2 };
+    return { side: this.last, prob: 0.52, weight: 0.8 };
   }
 }
+
+/* 5. Streak Break (gãy bệt) */
+class StreakBreak extends Strategy {
+  constructor() { super('streak_break'); this.last = null; this.run = 0; }
+  update(side) { if (side === this.last) this.run++; else { this.last = side; this.run = 1; } }
+  predict() {
+    if (this.last === null) return { side: TAI, prob: 0.5, weight: 1 };
+    if (this.run >= 5) return { side: this.last === TAI ? XIU : TAI, prob: 0.6, weight: 1.4 };
+    if (this.run >= 3) return { side: this.last === TAI ? XIU : TAI, prob: 0.55, weight: 1.1 };
+    return { side: this.last === TAI ? XIU : TAI, prob: 0.52, weight: 0.7 };
+  }
+}
+
+/* 6. EMA */
 class EmaStrategy extends Strategy {
-  constructor(alpha) { super('ema'); this.alpha = alpha; this.ema = 0; }
+  constructor(alpha = 0.3) { super('ema'); this.alpha = alpha; this.ema = 0; }
   update(side) { const v = side === TAI ? 1 : -1; this.ema = this.alpha * v + (1 - this.alpha) * this.ema; }
   predict() {
-    if (Math.abs(this.ema) < 0.05) return { side: TAI, prob: 0.5 };
+    if (Math.abs(this.ema) < 0.05) return { side: TAI, prob: 0.5, weight: 1 };
     const side = this.ema > 0 ? TAI : XIU;
-    const conf = Math.min(0.95, 0.5 + Math.abs(this.ema) * 0.35);
-    return { side, prob: conf };
+    return { side, prob: clamp(0.5 + Math.abs(this.ema) * 0.4, 0.5, 0.85), weight: 1 };
   }
 }
+
+/* 7. Pattern depth 4 */
 class PatternStrategy extends Strategy {
-  constructor(depth) { super('pattern' + depth); this.depth = depth; this.hist = []; this.table = new Map(); }
+  constructor(depth = 4) { super('pattern' + depth); this.depth = depth; this.hist = []; this.table = new Map(); }
   update(side) {
     this.hist.push(side === TAI ? 'T' : 'X');
     if (this.hist.length > this.depth) this.hist.shift();
@@ -123,46 +146,149 @@ class PatternStrategy extends Strategy {
     }
   }
   predict() {
-    if (this.hist.length < this.depth) return { side: TAI, prob: 0.5 };
+    if (this.hist.length < this.depth) return { side: TAI, prob: 0.5, weight: 1 };
     const key = this.hist.slice(-this.depth).join('|');
-    const c = this.table.get(key);
-    if (!c) return { side: TAI, prob: 0.5 };
+    const c = this.table.get(key) || { T: 0, X: 0 };
     const total = c.T + c.X;
-    const pTai = total ? c.T / total : 0.5;
-    return pTai >= 0.5 ? { side: TAI, prob: pTai } : { side: XIU, prob: 1 - pTai };
+    if (total < 2) return { side: TAI, prob: 0.5, weight: 1 };
+    const pTai = c.T / total;
+    return pTai >= 0.5 ? { side: TAI, prob: pTai, weight: 1 } : { side: XIU, prob: 1 - pTai, weight: 1 };
   }
 }
-class RandomWalk extends Strategy {
+
+/* 8. Global Frequency */
+class FrequencyStrategy extends Strategy {
   constructor() { super('freq'); this.cnt = { T: 0, X: 0 }; }
   update(side) { this.cnt[side === TAI ? 'T' : 'X']++; }
   predict() {
     const total = this.cnt.T + this.cnt.X;
-    if (!total) return { side: TAI, prob: 0.5 };
+    if (total < 20) return { side: TAI, prob: 0.5, weight: 1 };
     const p = this.cnt.T / total;
-    return p >= 0.5 ? { side: TAI, prob: p } : { side: XIU, prob: 1 - p };
+    return p >= 0.5 ? { side: TAI, prob: p, weight: 1 } : { side: XIU, prob: 1 - p, weight: 1 };
   }
 }
+
+/* 9. Gap Rhythm — khoảng cách giữa các lần đổi cầu */
+class GapRhythmStrategy extends Strategy {
+  constructor() { super('gap_rhythm'); this.seq = []; this.gaps = []; this.lastChange = 0; }
+  update(side) {
+    const s = side === TAI ? 'T' : 'X';
+    if (this.seq.length > 0 && s !== this.seq[this.seq.length - 1]) {
+      this.gaps.push(this.seq.length - this.lastChange);
+      this.lastChange = this.seq.length;
+      if (this.gaps.length > 20) this.gaps.shift();
+    }
+    this.seq.push(s);
+    if (this.seq.length > 200) { this.seq.shift(); this.lastChange--; }
+  }
+  predict() {
+    if (this.gaps.length < 3) return { side: TAI, prob: 0.5, weight: 1 };
+    const avgGap = this.gaps.reduce((a, b) => a + b, 0) / this.gaps.length;
+    const curGap = this.seq.length - this.lastChange;
+    const last = this.seq[this.seq.length - 1];
+    // Nếu khoảng cách hiện tại gần bằng avgGap → sắp đổi
+    if (curGap >= avgGap - 1 && curGap <= avgGap + 1) {
+      const next = last === 'T' ? XIU : TAI;
+      return { side: next, prob: 0.58, weight: 1.3 };
+    }
+    // Nếu chưa tới gap → theo cầu hiện tại
+    if (curGap < avgGap - 1) {
+      const next = last === 'T' ? TAI : XIU;
+      return { side: next, prob: 0.55, weight: 1.0 };
+    }
+    return { side: TAI, prob: 0.5, weight: 0.8 };
+  }
+}
+
+/* 10. Entropy — đo độ ngẫu nhiên */
+class EntropyStrategy extends Strategy {
+  constructor() { super('entropy'); this.seq = []; }
+  update(side) {
+    this.seq.push(side === TAI ? 'T' : 'X');
+    if (this.seq.length > 30) this.seq.shift();
+  }
+  predict() {
+    if (this.seq.length < 10) return { side: TAI, prob: 0.5, weight: 1 };
+    // Đếm số lần đổi
+    let changes = 0;
+    for (let i = 1; i < this.seq.length; i++) if (this.seq[i] !== this.seq[i - 1]) changes++;
+    const rate = changes / (this.seq.length - 1);
+    // Nếu rate < 0.35 → cầu bệt → theo bệt
+    // Nếu rate > 0.65 → cầu nhảy → theo nhảy
+    const last = this.seq[this.seq.length - 1];
+    if (rate < 0.35) return { side: last === 'T' ? TAI : XIU, prob: 0.58, weight: 1.2 };
+    if (rate > 0.65) return { side: last === 'T' ? XIU : TAI, prob: 0.58, weight: 1.2 };
+    return { side: TAI, prob: 0.5, weight: 0.8 };
+  }
+}
+
+/* 11. Drift Trend */
+class DriftStrategy extends Strategy {
+  constructor(window = 20) { super('drift' + window); this.window = window; this.seq = []; }
+  update(side) {
+    this.seq.push(side === TAI ? 'T' : 'X');
+    if (this.seq.length > this.window * 2) this.seq.shift();
+  }
+  predict() {
+    if (this.seq.length < this.window) return { side: TAI, prob: 0.5, weight: 1 };
+    const recent = this.seq.slice(-this.window);
+    const tCount = recent.filter(c => c === 'T').length;
+    const ratio = tCount / recent.length;
+    // Nếu lệch > 0.55 → trend rõ
+    if (ratio > 0.55) return { side: TAI, prob: clamp(0.5 + (ratio - 0.5) * 1.4, 0.5, 0.75), weight: 1 };
+    if (ratio < 0.45) return { side: XIU, prob: clamp(0.5 + (0.5 - ratio) * 1.4, 0.5, 0.75), weight: 1 };
+    return { side: TAI, prob: 0.5, weight: 0.8 };
+  }
+}
+
+/* 12. Anti-Streak (bẻ cầu) — chỉ kích hoạt khi bệt > 5 */
+class AntiStreakStrategy extends Strategy {
+  constructor() { super('anti_streak'); this.last = null; this.run = 0; }
+  update(side) { if (side === this.last) this.run++; else { this.last = side; this.run = 1; } }
+  predict() {
+    if (this.run >= 6) return { side: this.last === TAI ? XIU : TAI, prob: 0.62, weight: 1.4 };
+    if (this.run >= 5) return { side: this.last === TAI ? XIU : TAI, prob: 0.55, weight: 1.1 };
+    return { side: TAI, prob: 0.5, weight: 0.5 };
+  }
+}
+
 function buildStrategies() {
   return [
-    new MarkovN(1), new MarkovN(2), new MarkovN(3),
-    new StreakStrategy(true), new StreakStrategy(false),
+    new BayesianMarkov(1), new BayesianMarkov(2), new BayesianMarkov(3),
+    new StreakFollow(), new StreakBreak(),
     new EmaStrategy(0.3),
     new PatternStrategy(4),
-    new RandomWalk()
+    new FrequencyStrategy(),
+    new GapRhythmStrategy(),
+    new EntropyStrategy(),
+    new DriftStrategy(20),
+    new AntiStreakStrategy()
   ];
 }
-function walkForward(records, burn = 20, maxTest = 300) {
+
+/* ============ WALK-FORWARD + ADAPTIVE WEIGHTS ============ */
+function walkForward(records, burn = 30, maxTest = 400) {
   const strategies = buildStrategies();
   const accs = {};
-  strategies.forEach(s => accs[s.name] = { correct: 0, total: 0 });
+  strategies.forEach(s => accs[s.name] = { correct: 0, total: 0, recentCorrect: 0, recentTotal: 0 });
+  const window = 30;
+  const recentBuf = {};
+  strategies.forEach(s => recentBuf[s.name] = []);
+
   let tested = 0;
   for (let i = 0; i < records.length; i++) {
     const rec = records[i];
     if (i >= burn) {
       for (const s of strategies) {
         const p = s.predict();
-        if (p.side === rec.tx) accs[s.name].correct++;
+        const isHit = p.side === rec.tx;
         accs[s.name].total++;
+        if (isHit) accs[s.name].correct++;
+        // recent accuracy
+        recentBuf[s.name].push(isHit ? 1 : 0);
+        if (recentBuf[s.name].length > window) recentBuf[s.name].shift();
+        accs[s.name].recentTotal = recentBuf[s.name].length;
+        accs[s.name].recentCorrect = recentBuf[s.name].reduce((a, b) => a + b, 0);
       }
       tested++;
       if (tested >= maxTest) break;
@@ -171,10 +297,15 @@ function walkForward(records, burn = 20, maxTest = 300) {
   }
   return { strategies, accs };
 }
-function softmaxWeights(accs, temp = 0.05) {
+
+function computeAdaptiveWeights(accs, temp = 0.06) {
   const rates = {};
   for (const [name, v] of Object.entries(accs)) {
-    rates[name] = v.total ? v.correct / v.total : 0.5;
+    // Dùng recent accuracy (đã gộp cả dài hạn) để phản ánh xu hướng gần đây
+    const longRate = v.total ? v.correct / v.total : 0.5;
+    const recentRate = v.recentTotal >= 10 ? v.recentCorrect / v.recentTotal : longRate;
+    // Blend: 60% recent + 40% long
+    rates[name] = 0.6 * recentRate + 0.4 * longRate;
   }
   const mx = Math.max(...Object.values(rates));
   const exps = {};
@@ -186,25 +317,37 @@ function softmaxWeights(accs, temp = 0.05) {
   for (const [n, e] of Object.entries(exps)) weights[n] = e / z;
   return { weights, rates };
 }
+
 class WeightedEnsemble {
-  constructor(weights) {
+  constructor(weights, strategies) {
     this.weights = weights;
-    this.strategies = buildStrategies();
+    this.strategies = strategies || buildStrategies();
     this.smap = {};
     for (const s of this.strategies) this.smap[s.name] = s;
   }
   update(side) { for (const s of this.strategies) s.update(side); }
   predict() {
+    let totalWeight = 0;
     let pTai = 0;
+    const details = [];
     for (const [name, w] of Object.entries(this.weights)) {
       const s = this.smap[name];
+      if (!s) continue;
       const p = s.predict();
       const probTai = p.side === TAI ? p.prob : 1 - p.prob;
-      pTai += w * probTai;
+      const effectiveWeight = w * (p.weight || 1);
+      pTai += effectiveWeight * probTai;
+      totalWeight += effectiveWeight;
+      details.push({ name, side: p.side, prob: p.prob, probTai, weight: w, eff: effectiveWeight });
     }
-    const side = pTai >= 0.5 ? TAI : XIU;
-    const conf = pTai >= 0.5 ? pTai : 1 - pTai;
-    return { side, conf };
+    if (totalWeight === 0) return { side: TAI, conf: 0.5, details };
+    const normalized = pTai / totalWeight;
+    const side = normalized >= 0.5 ? TAI : XIU;
+    const rawConf = normalized >= 0.5 ? normalized : 1 - normalized;
+    // Confidence calibration: smooth curve, cap tại 0.88 để tránh overfit
+    const calibrated = 0.5 + (rawConf - 0.5) * 0.85;
+    const conf = clamp(calibrated, 0.5, 0.88);
+    return { side, conf, details };
   }
 }
 
@@ -270,7 +413,7 @@ function parseSessions(raw) {
   }).filter(Boolean);
 }
 
-/* ============ DEMO FALLBACK ============ */
+/* ============ DEMO ============ */
 function generateDemoRecords(n = 200) {
   const out = [];
   let sid = 999000000;
@@ -366,7 +509,7 @@ function settlePending() {
   mem.pending.trang_thai = trangThai;
 }
 
-/* ============ HTML UI ============ */
+/* ============ HTML UI với xúc xắc 3D ============ */
 function buildUIHtml() {
   return `<!DOCTYPE html>
 <html lang="vi">
@@ -376,7 +519,12 @@ function buildUIHtml() {
 <meta name="theme-color" content="#0a0a0f">
 <title>ZEUSS · Dự Đoán Tài Xỉu</title>
 <style>
-  :root{--bg-0:#08080c;--gray-1:#e8e8ee;--gray-2:#b8b8c4;--gray-3:#8a8a96;--gray-4:#5a5a66;--border:#2a2a34;--border-2:#3a3a48;--tai:#4ade80;--xiu:#f87171;--gold:#fbbf24}
+  :root{
+    --bg-0:#08080c;--bg-1:#0f0f16;--bg-2:#17171f;--bg-3:#22222c;
+    --gray-1:#e8e8ee;--gray-2:#b8b8c4;--gray-3:#8a8a96;--gray-4:#5a5a66;--gray-5:#3a3a44;
+    --border:#2a2a34;--border-2:#3a3a48;
+    --tai:#4ade80;--xiu:#f87171;--gold:#fbbf24;
+  }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{margin:0;padding:0;height:100%;background:var(--bg-0);color:var(--gray-1);font-family:'Be Vietnam Pro',system-ui,sans-serif;font-size:14px;overflow:hidden}
   body{display:flex;flex-direction:column}
@@ -388,19 +536,99 @@ function buildUIHtml() {
   .p-head{display:flex;justify-content:space-between;margin-bottom:8px;font-size:10px;font-weight:900;letter-spacing:1.5px;text-transform:uppercase;color:var(--gray-3)}
   .p-head .phien{font-family:monospace;color:var(--gold);font-size:12px}
   .p-main{display:grid;grid-template-columns:1fr auto;gap:10px}
-  .p-box{border-radius:12px;background:linear-gradient(145deg,#22222c,#0a0a10);border:1px solid var(--border-2);padding:10px;text-align:center}
+  .p-box{border-radius:12px;background:linear-gradient(145deg,#22222c,#0a0a10);border:1px solid var(--border-2);padding:10px;text-align:center;transition:all .3s}
   .p-box.tai{border-color:var(--tai);box-shadow:0 0 20px rgba(74,222,128,.25)}
   .p-box.xiu{border-color:var(--xiu);box-shadow:0 0 20px rgba(248,113,113,.25)}
   .p-box .label{font-size:9px;color:var(--gray-3);text-transform:uppercase;margin-bottom:4px}
-  .p-box .val{font-size:32px;font-weight:900;letter-spacing:2px;color:#fff;text-shadow:0 0 16px currentColor,0 2px 4px #000}
+  .p-box .val{font-size:32px;font-weight:900;letter-spacing:2px;color:#fff;text-shadow:0 0 16px currentColor,0 2px 4px #000;line-height:1}
   .p-box.tai .val{color:var(--tai);text-shadow:0 0 20px rgba(74,222,128,.7),0 2px 4px #000}
   .p-box.xiu .val{color:var(--xiu);text-shadow:0 0 20px rgba(248,113,113,.7),0 2px 4px #000}
   .p-box .conf{font-size:11px;color:var(--gray-2);margin-top:4px}
   .p-box .conf b{color:#fff}
+
   .p-prev{border-radius:12px;background:#0a0a10;border:1px solid var(--border);padding:8px 10px;min-width:150px;text-align:center}
   .p-prev .lbl{font-size:9px;color:var(--gray-4);text-transform:uppercase;margin-bottom:5px}
-  .dice-row{display:flex;gap:6px;justify-content:center;margin-bottom:6px}
-  .dice{width:30px;height:30px;background:linear-gradient(145deg,#e8e8ee,#b8b8c4);border-radius:7px;display:grid;place-items:center;font-size:16px;font-weight:900;color:#0a0a0f;box-shadow:0 3px 0 #5a5a66,0 4px 8px rgba(0,0,0,.6)}
+
+  /* ===== DICE 3D ===== */
+  .dice-row{display:flex;gap:8px;justify-content:center;margin-bottom:8px;perspective:600px}
+  .dice3d{
+    width:34px;height:34px;position:relative;
+    transform-style:preserve-3d;
+    transform:rotateX(-20deg) rotateY(25deg) rotateZ(-5deg);
+    transition:transform .6s cubic-bezier(.34,1.56,.64,1);
+    animation:floatDice 3s ease-in-out infinite;
+  }
+  .dice3d:nth-child(2){ animation-delay:.3s; }
+  .dice3d:nth-child(3){ animation-delay:.6s; }
+  @keyframes floatDice{
+    0%,100%{ transform:rotateX(-20deg) rotateY(25deg) rotateZ(-5deg) translateY(0); }
+    50%{ transform:rotateX(-20deg) rotateY(25deg) rotateZ(-5deg) translateY(-2px); }
+  }
+  .dice3d .face{
+    position:absolute;width:34px;height:34px;
+    background:linear-gradient(145deg,#ffffff 0%,#e0e0e8 50%,#b8b8c4 100%);
+    border-radius:6px;
+    box-shadow:inset 0 0 6px rgba(0,0,0,0.15);
+    display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,1fr);
+    padding:3px;gap:1px;
+  }
+  .dice3d .face.front{ transform:translateZ(17px); }
+  .dice3d .face.back{ transform:rotateY(180deg) translateZ(17px); }
+  .dice3d .face.right{ transform:rotateY(90deg) translateZ(17px); }
+  .dice3d .face.left{ transform:rotateY(-90deg) translateZ(17px); }
+  .dice3d .face.top{ transform:rotateX(90deg) translateZ(17px); }
+  .dice3d .face.bottom{ transform:rotateX(-90deg) translateZ(17px); }
+
+  .dice3d .pip{
+    width:100%;height:100%;
+    border-radius:50%;
+    background:radial-gradient(circle at 30% 30%,#1a1a22 0%,#000 100%);
+    box-shadow:inset 0 1px 2px rgba(0,0,0,0.8);
+  }
+  .dice3d .pip.off{ opacity:0; }
+
+  /* Layout pip cho từng mặt */
+  .face-1 .pip:nth-child(5){ opacity:1; }
+  .face-1 .pip:not(:nth-child(5)){ opacity:0; }
+
+  .face-2 .pip:nth-child(1),
+  .face-2 .pip:nth-child(9){ opacity:1; }
+  .face-2 .pip:not(:nth-child(1)):not(:nth-child(9)){ opacity:0; }
+
+  .face-3 .pip:nth-child(1),
+  .face-3 .pip:nth-child(5),
+  .face-3 .pip:nth-child(9){ opacity:1; }
+  .face-3 .pip:not(:nth-child(1)):not(:nth-child(5)):not(:nth-child(9)){ opacity:0; }
+
+  .face-4 .pip:nth-child(1),
+  .face-4 .pip:nth-child(3),
+  .face-4 .pip:nth-child(7),
+  .face-4 .pip:nth-child(9){ opacity:1; }
+  .face-4 .pip:not(:nth-child(1)):not(:nth-child(3)):not(:nth-child(7)):not(:nth-child(9)){ opacity:0; }
+
+  .face-5 .pip:nth-child(1),
+  .face-5 .pip:nth-child(3),
+  .face-5 .pip:nth-child(5),
+  .face-5 .pip:nth-child(7),
+  .face-5 .pip:nth-child(9){ opacity:1; }
+  .face-5 .pip:not(:nth-child(1)):not(:nth-child(3)):not(:nth-child(5)):not(:nth-child(7)):not(:nth-child(9)){ opacity:0; }
+
+  .face-6 .pip:nth-child(1),
+  .face-6 .pip:nth-child(3),
+  .face-6 .pip:nth-child(4),
+  .face-6 .pip:nth-child(6),
+  .face-6 .pip:nth-child(7),
+  .face-6 .pip:nth-child(9){ opacity:1; }
+  .face-6 .pip:not(:nth-child(1)):not(:nth-child(3)):not(:nth-child(4)):not(:nth-child(6)):not(:nth-child(7)):not(:nth-child(9)){ opacity:0; }
+
+  /* Xoay xúc xắc để show mặt mong muốn */
+  .dice3d.roll-1{ transform:rotateX(0) rotateY(0) rotateZ(0); }
+  .dice3d.roll-2{ transform:rotateX(0) rotateY(-90deg) rotateZ(0); }
+  .dice3d.roll-3{ transform:rotateX(0) rotateY(-180deg) rotateZ(0); }
+  .dice3d.roll-4{ transform:rotateX(0) rotateY(90deg) rotateZ(0); }
+  .dice3d.roll-5{ transform:rotateX(-90deg) rotateY(0) rotateZ(0); }
+  .dice3d.roll-6{ transform:rotateX(90deg) rotateY(0) rotateZ(0); }
+
   .p-prev .sum{font-size:11px;color:var(--gray-2)}
   .p-prev .sum b{color:#fff}
   .tx-tai{color:var(--tai);font-weight:900}.tx-xiu{color:var(--xiu);font-weight:900}
@@ -412,7 +640,7 @@ function buildUIHtml() {
   .data-time{font-size:10px;color:var(--gray-4);text-align:center;margin-top:8px;font-family:monospace}
   .data-time.live{color:var(--tai)}.data-time.stale{color:var(--xiu)}
   .btn-game-fallback{display:block;margin-top:8px;text-align:center;background:#2a2a34;color:#fff;text-decoration:none;padding:8px;border-radius:8px;font-size:11px;font-weight:900;text-transform:uppercase}
-  @media(min-width:900px){body{flex-direction:row}#gameWrap{flex:1;height:100vh}#predictPanel{flex:0 0 340px;border-top:0;border-left:1px solid var(--border-2);max-height:100vh;overflow-y:auto}.p-box .val{font-size:38px}}
+  @media(min-width:900px){body{flex-direction:row}#gameWrap{flex:1;height:100vh}#predictPanel{flex:0 0 340px;border-top:0;border-left:1px solid var(--border-2);max-height:100vh;overflow-y:auto}.p-box .val{font-size:38px}.dice3d{width:42px;height:42px}.dice3d .face{width:42px;height:42px;transform:none}.dice3d .face.front{transform:translateZ(21px)}.dice3d .face.back{transform:rotateY(180deg) translateZ(21px)}.dice3d .face.right{transform:rotateY(90deg) translateZ(21px)}.dice3d .face.left{transform:rotateY(-90deg) translateZ(21px)}.dice3d .face.top{transform:rotateX(90deg) translateZ(21px)}.dice3d .face.bottom{transform:rotateX(-90deg) translateZ(21px)}}
 </style>
 </head>
 <body>
@@ -433,8 +661,31 @@ function buildUIHtml() {
     </div>
     <div class="p-prev">
       <div class="lbl">Phiên trước <span id="prevPhien" style="font-family:monospace;color:var(--gold)">#--</span></div>
-      <div class="dice-row">
-        <div class="dice" id="d1">?</div><div class="dice" id="d2">?</div><div class="dice" id="d3">?</div>
+      <div class="dice-row" id="diceRow">
+        <div class="dice3d" id="d1">
+          <div class="face front"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face back"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face right"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face left"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face top"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face bottom"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+        </div>
+        <div class="dice3d" id="d2">
+          <div class="face front"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face back"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face right"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face left"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face top"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face bottom"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+        </div>
+        <div class="dice3d" id="d3">
+          <div class="face front"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face back"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face right"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face left"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face top"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+          <div class="face bottom"><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div><div class="pip"></div></div>
+        </div>
       </div>
       <div class="sum" id="prevSum">-- · --</div>
     </div>
@@ -447,10 +698,9 @@ function buildUIHtml() {
   <a class="btn-game-fallback" href="https://play.lc79.cool" target="_blank">🎮 Mở Game Nếu Khung Bị Chặn</a>
 </div>
 <script>
-const DICE = ['','⚀','⚁','⚂','⚃','⚄','⚅'];
 let lastSuccess = 0, failCount = 0, lastErr = '';
 const $ = id => document.getElementById(id);
-function face(n){ n=Number(n); return (n>=1&&n<=6)?DICE[n]:'?'; }
+
 function updateTime(){
   const el = $('dataTime');
   if(!lastSuccess){ el.textContent='Đang kết nối API...'; el.className='data-time'; return; }
@@ -463,6 +713,20 @@ setInterval(updateTime, 1000);
 $('gameFrame').addEventListener('load',()=>setTimeout(()=>$('gameLoading').classList.add('hide'),300));
 setTimeout(()=>$('gameLoading').classList.add('hide'),4000);
 
+function setDiceFace(diceEl, val){
+  const v = Math.max(1, Math.min(6, Number(val) || 1));
+  // Đổi class để xoay xúc xắc
+  diceEl.className = 'dice3d roll-' + v;
+  // Gán pip classes cho 6 mặt
+  const faces = diceEl.querySelectorAll('.face');
+  faces.forEach((face, idx) => {
+    // Mặt trước = 1, sau = 6, phải = 3, trái = 4, trên = 5, dưới = 2 (đối diện tổng = 7)
+    const faceVal = [1, 6, 3, 4, 5, 2][idx];
+    face.classList.remove('face-1','face-2','face-3','face-4','face-5','face-6');
+    face.classList.add('face-' + faceVal);
+  });
+}
+
 function apply(d){
   $('phienNext').textContent='#'+(d.phien_next||'--');
   $('predictVal').textContent=d.du_doan||'--';
@@ -471,13 +735,20 @@ function apply(d){
   box.classList.remove('tai','xiu');
   if(d.du_doan_tx==='T') box.classList.add('tai');
   else if(d.du_doan_tx==='X') box.classList.add('xiu');
+
   const p=d.phien_truoc||{};
   $('prevPhien').textContent='#'+(p.phien||'--');
-  $('d1').textContent=face(p.d1);$('d2').textContent=face(p.d2);$('d3').textContent=face(p.d3);
+
+  // Cập nhật xúc xắc 3D
+  setDiceFace($('d1'), p.d1);
+  setDiceFace($('d2'), p.d2);
+  setDiceFace($('d3'), p.d3);
+
   const tx=p.tx||'';
   const lbl=tx==='T'?'TÀI':(tx==='X'?'XỈU':'--');
   const cls=tx==='T'?'tx-tai':(tx==='X'?'tx-xiu':'');
   $('prevSum').innerHTML=(p.tong||'--')+' · <span class="'+cls+'">'+lbl+'</span>';
+
   const cq=d.cho_ket_qua||{};
   $('statusVal').textContent=(cq.icon||'⏳')+' '+((cq.trang_thai||'⏳ Chờ...').replace(/^[✅❌⏳]\\s*/,''));
   $('statusVal').className='val '+(cq.icon==='✅'?'ok':(cq.icon==='❌'?'err':'warn'));
@@ -486,6 +757,7 @@ function apply(d){
     $('resultVal').textContent=kq==='T'?'TÀI':'XỈU';
     $('resultVal').className='val '+(kq===cq.du_doan_tx?'ok':'err');
   } else { $('resultVal').textContent='chưa có'; $('resultVal').className='val warn'; }
+
   lastSuccess=Date.now(); failCount=0; lastErr=''; updateTime();
 }
 
@@ -524,7 +796,6 @@ export default {
       return new Response(null, { status: 204, headers: cors() });
     }
 
-    // Route /ui -> HTML
     if (path === '/ui' || path === '/') {
       return new Response(buildUIHtml(), {
         status: 200,
@@ -558,7 +829,8 @@ export default {
         history: mem.history.length,
         doi_soat: mem.doiSoat.length,
         upstream_ok: !!raw && sessions.length > 0,
-        error: mem.lastErr
+        error: mem.lastErr,
+        algo: 'ensemble-v2'
       });
     }
 
@@ -571,9 +843,9 @@ export default {
       }
 
       const { strategies, accs } = walkForward(records);
-      const { weights, rates } = softmaxWeights(accs);
+      const { weights, rates } = computeAdaptiveWeights(accs);
 
-      const ens = new WeightedEnsemble(weights);
+      const ens = new WeightedEnsemble(weights, strategies);
       for (const rec of records) ens.update(rec.tx);
       const pred = ens.predict();
 
@@ -609,6 +881,7 @@ export default {
 
       const response = {
         success: true,
+        algo: 'ensemble-v2',
         offline_mode: mem.offlineMode,
         phien_next: nextPhien,
         phien_truoc: latest ? {
@@ -623,7 +896,7 @@ export default {
         du_doan_tx,
         tin_cay: Math.round(pred.conf * 100),
         n_input: n,
-        n_backtest: Math.min(300, Math.max(0, n - 20)),
+        n_backtest: Math.min(400, Math.max(0, n - 30)),
         weights: objRound(weights, 4),
         strategy_accuracy: objRound(rates, 4),
         per_strategy: perStrategy,
@@ -640,7 +913,7 @@ export default {
           du_doan,
           ket_qua: null
         },
-        lich_su_doi_soat: mem.doiSoat.slice(0, 15),
+        lich_su_doi_soat: mem.doiSoat.slice(0, 20),
         tong_ket_doi_soat: {
           tong: mem.doiSoat.length,
           dung: mem.doiSoat.filter(x => x.dung === true).length,
