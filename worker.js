@@ -1,21 +1,29 @@
 /**
  * ZEUSS TAIXIU API · Cloudflare Worker
  * GET /predict?mode=dice3
+ * GET /history
+ * GET /health
  */
 
 const BASE = 'https://wtxmd52.tele68.com/v1/txmd5/sessions';
-const AT = '925d326ab77116c2a46aa6dcce315fc5'; // at=...
+const AT = '925d326ab77116c2a46aa6dcce315fc5';
 const JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjY2VzcyIsIm5pY2tOYW1lIjoia2ltZGF5ZSIsImFjY2Vzc1Rva2VuIjoiOTI1ZDMyNmFiNzcxMTZjMmE0NmFhNmRjY2UzMTVmYzUiLCJpc0xvZ2luIjp0cnVlLCJtb25leSI6MCwiaWQiOiI4Nzc0NTEwIiwidXNlcm5hbWUiOiJraW1uZXR2YyIsImlhdCI6MTc5ODQzMjMxMCwiZXhwIjoxNzk4NDYxMTEwfQ.xnhDFJUdCqDmzIHJZLjmghFylZA-EDtv9tZXaI05vhQ';
 
-const HISTORY_KEY = 'tx:history_v3';
+const HISTORY_KEY = 'tx:history_v4';
 const HISTORY_MAX = 200;
+const DOI_SOAT_MAX = 30; // lưu tối đa 30 phiên đối soát gần nhất
 const TAI = 'TAI', XIU = 'XIU';
 
 const mem = {
-  history: [], pending: null, loaded: false,
-  cache: { t: 0, data: null }, lastErr: null
+  history: [],          // lịch sử phiên (mới -> cũ)
+  doiSoat: [],          // lịch sử đối soát ✅❌⏳ (mới -> cũ)
+  pending: null,        // phiên đang chờ kết quả
+  loaded: false,
+  cache: { t: 0, data: null },
+  lastErr: null
 };
 
+/* ============ HELPERS ============ */
 function cors(r) {
   const o = r?.headers.get('Origin') || '*';
   return {
@@ -25,18 +33,22 @@ function cors(r) {
   };
 }
 function json(obj, status = 200, req = null) {
-  return new Response(JSON.stringify(obj), {
+  return new Response(JSON.stringify(obj, null, 2), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...cors(req) }
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...cors(req)
+    }
   });
 }
 function getKv(env) { return env && (env.TX_KV || env.KEYS_KV || env.ZEUSS_KV) || null; }
+function txShort(tx) { return tx === TAI ? 'T' : (tx === XIU ? 'X' : ''); }
 
 /* ============ THUẬT TOÁN ============ */
 function normalizeResult(r, mode = 'dice3') {
   if (r === TAI || r === XIU) return r;
-  if (r === 'XI' || r === 'xi') return XIU;
-  if (r === 'X' || r === 'x') return XIU;
+  if (r === 'XI' || r === 'xi' || r === 'X' || r === 'x') return XIU;
   if (r === 'T' || r === 't') return TAI;
   const n = Number(r);
   if (Number.isNaN(n)) return null;
@@ -48,12 +60,16 @@ function txStreak(seq) {
   if (!seq.length) return { side: null, len: 0 };
   const side = seq[seq.length - 1];
   let len = 0;
-  for (let i = seq.length - 1; i >= 0; i--) { if (seq[i] === side) len++; else break; }
+  for (let i = seq.length - 1; i >= 0; i--) {
+    if (seq[i] === side) len++; else break;
+  }
   return { side, len };
 }
 function taixiuPredict(history, mode = 'dice3') {
   const seq = history.map(r => normalizeResult(r, mode)).filter(Boolean);
-  if (seq.length < 4) return { bet: null, confidence: 0, reasons: ['cần tối thiểu 4 phiên'] };
+  if (seq.length < 4) {
+    return { bet: null, confidence: 0, reasons: ['cần tối thiểu 4 phiên'] };
+  }
   const taiCount = seq.filter(x => x === TAI).length;
   const xiuCount = seq.filter(x => x === XIU).length;
   let scoreT = 0, scoreX = 0;
@@ -93,7 +109,7 @@ function taixiuPredict(history, mode = 'dice3') {
   return { bet, confidence, reasons, streak: s };
 }
 
-/* ============ FETCH ============ */
+/* ============ FETCH UPSTREAM ============ */
 async function fetchUpstream(force = false) {
   const now = Date.now();
   if (!force && mem.cache.data && now - mem.cache.t < 3000) return mem.cache.data;
@@ -120,25 +136,20 @@ async function fetchUpstream(force = false) {
   }
 }
 
-/* ============ PARSE: id / dices / point / resultTruyenThong ============ */
+/* ============ PARSE ============ */
 function parseSessions(raw) {
   if (!raw) return [];
   const arr = Array.isArray(raw.list) ? raw.list
     : Array.isArray(raw.data) ? raw.data
     : Array.isArray(raw) ? raw
     : [];
-
   return arr.map(r => {
     if (!r || typeof r !== 'object') return null;
-
     const phien = r.id ?? r.phien ?? r.session ?? null;
     let d1 = null, d2 = null, d3 = null;
     if (Array.isArray(r.dices) && r.dices.length >= 3) {
       d1 = Number(r.dices[0]); d2 = Number(r.dices[1]); d3 = Number(r.dices[2]);
-    } else if (Array.isArray(r.dice) && r.dice.length >= 3) {
-      d1 = Number(r.dice[0]); d2 = Number(r.dice[1]); d3 = Number(r.dice[2]);
     }
-
     let tong = r.point ?? r.tong ?? r.total ?? null;
     if (tong == null && d1 != null && d2 != null && d3 != null) tong = d1 + d2 + d3;
     tong = tong != null ? Number(tong) : null;
@@ -171,8 +182,11 @@ async function loadKv(env) {
   if (!kv) return;
   try {
     const saved = await kv.get(HISTORY_KEY, { type: 'json' });
-    if (saved && Array.isArray(saved.history)) mem.history = saved.history.slice(0, HISTORY_MAX);
-    if (saved && saved.pending) mem.pending = saved.pending;
+    if (saved) {
+      if (Array.isArray(saved.history)) mem.history = saved.history.slice(0, HISTORY_MAX);
+      if (Array.isArray(saved.doiSoat)) mem.doiSoat = saved.doiSoat.slice(0, DOI_SOAT_MAX);
+      if (saved.pending) mem.pending = saved.pending;
+    }
   } catch (_) {}
 }
 async function saveKv(env, ctx) {
@@ -180,6 +194,7 @@ async function saveKv(env, ctx) {
   if (!kv) return;
   const payload = JSON.stringify({
     history: mem.history.slice(0, HISTORY_MAX),
+    doiSoat: mem.doiSoat.slice(0, DOI_SOAT_MAX),
     pending: mem.pending
   });
   const p = kv.put(HISTORY_KEY, payload, { expirationTtl: 7 * 86400 }).catch(() => {});
@@ -196,16 +211,43 @@ function mergeSessions(sessions) {
   const all = Array.from(map.values()).sort((a, b) => Number(b.phien) - Number(a.phien));
   mem.history = all.slice(0, HISTORY_MAX);
 }
+
+// Đối soát phiên đang chờ -> ghi vào mem.doiSoat
 function settlePending() {
   if (!mem.pending) return;
   const latest = mem.history[0];
   if (!latest) return;
-  if (String(latest.phien) === String(mem.pending.phien)) {
-    const actual = latest.tx === TAI ? 'T' : 'X';
-    mem.pending.ket_qua_tx = actual;
-    mem.pending.trang_thai = (actual === mem.pending.du_doan_tx) ? '✅ ĐÚNG' : '❌ SAI';
-    mem.pending.icon = (actual === mem.pending.du_doan_tx) ? '✅' : '❌';
-  }
+  if (String(latest.phien) !== String(mem.pending.phien)) return;
+
+  const actualTx = txShort(latest.tx);
+  const isCorrect = actualTx === mem.pending.du_doan_tx;
+  const icon = isCorrect ? '✅' : '❌';
+  const trangThai = isCorrect ? '✅ ĐÚNG' : '❌ SAI';
+
+  // Nếu đã có trong doiSoat -> cập nhật; nếu chưa -> thêm mới
+  const idx = mem.doiSoat.findIndex(x => String(x.phien) === String(mem.pending.phien));
+  const record = {
+    phien: String(mem.pending.phien),
+    du_doan: mem.pending.du_doan,
+    du_doan_tx: mem.pending.du_doan_tx,
+    tin_cay: mem.pending.tin_cay,
+    ket_qua_tx: actualTx,
+    ket_qua: latest.tx === TAI ? 'TÀI' : 'XỈU',
+    dung: isCorrect,
+    icon,
+    trang_thai: trangThai
+  };
+  if (idx >= 0) mem.doiSoat[idx] = record;
+  else mem.doiSoat.unshift(record);
+
+  // Sắp xếp mới -> cũ, giới hạn
+  mem.doiSoat.sort((a, b) => Number(b.phien) - Number(a.phien));
+  mem.doiSoat = mem.doiSoat.slice(0, DOI_SOAT_MAX);
+
+  // Cập nhật pending với kết quả
+  mem.pending.ket_qua_tx = actualTx;
+  mem.pending.icon = icon;
+  mem.pending.trang_thai = trangThai;
 }
 
 /* ============ MAIN ============ */
@@ -225,6 +267,7 @@ export default {
       return json({
         status: 'ok',
         history: mem.history.length,
+        doi_soat: mem.doiSoat.length,
         upstream_ok: !!raw,
         parsed_now: sessions.length,
         error: mem.lastErr
@@ -234,32 +277,44 @@ export default {
     if (path === '/predict') {
       const mode = (url.searchParams.get('mode') || 'dice3').toLowerCase();
       const latest = mem.history[0] || null;
-      const seqNewToOld = mem.history.map(x => x.tx);
-      const seqOldToNew = seqNewToOld.slice().reverse();
+      const seqNewToOld = mem.history.map(x => txShort(x.tx));
+      const seqOldToNew = seqNewToOld.slice().reverse().map(c => c === 'T' ? TAI : XIU);
       const pred = taixiuPredict(seqOldToNew, mode);
 
       const nextPhien = latest ? String(Number(latest.phien) + 1) : '1';
       const du_doan_tx = pred.bet === TAI ? 'T' : (pred.bet === XIU ? 'X' : null);
       const du_doan = pred.bet === TAI ? 'TÀI' : (pred.bet === XIU ? 'XỈU' : null);
 
+      // Nếu là phiên mới -> tạo pending mới
       const isNewRound = !mem.pending || String(mem.pending.phien) !== nextPhien;
       if (isNewRound && du_doan_tx) {
         mem.pending = {
-          phien: nextPhien, du_doan, du_doan_tx,
+          phien: nextPhien,
+          du_doan,
+          du_doan_tx,
           tin_cay: pred.confidence,
-          trang_thai: '⏳ CHỜ KẾT QUẢ', icon: '⏳', ket_qua_tx: null
+          trang_thai: '⏳ CHỜ KẾT QUẢ',
+          icon: '⏳',
+          ket_qua_tx: null
         };
       }
 
+      // Streak hiện tại
       const streakInfo = txStreak(seqOldToNew);
       const cau_hien_tai = streakInfo.side
         ? `${streakInfo.side === TAI ? 'TÀI' : 'XỈU'} x${streakInfo.len}`
         : 'chưa có';
 
+      // Lịch sử dạng chuỗi ngắn TXTXTX...
+      const lichsu_short = seqNewToOld.join('');
+
+      // Đối soát gần nhất
+      const latestDoiSoat = mem.doiSoat[0] || null;
+
       const response = {
         success: true,
         "phien_#": nextPhien,
-        lichsu_: seqNewToOld.join(''),
+        lichsu_: lichsu_short,
         cau_hien_tai,
         du_doan,
         tin_cay: pred.confidence,
@@ -275,7 +330,22 @@ export default {
           phien: mem.pending.phien,
           du_doan: mem.pending.du_doan,
           ket_qua: mem.pending.ket_qua_tx
-        } : { icon: '⏳', trang_thai: '⏳ CHỜ KẾT QUẢ', phien: nextPhien, du_doan, ket_qua: null },
+        } : {
+          icon: '⏳',
+          trang_thai: '⏳ CHỜ KẾT QUẢ',
+          phien: nextPhien,
+          du_doan,
+          ket_qua: null
+        },
+        lich_su_doi_soat: mem.doiSoat.slice(0, 15), // 15 phiên gần nhất
+        tong_ket_doi_soat: {
+          tong: mem.doiSoat.length,
+          dung: mem.doiSoat.filter(x => x.dung === true).length,
+          sai: mem.doiSoat.filter(x => x.dung === false).length,
+          ty_le: mem.doiSoat.length > 0
+            ? Math.round((mem.doiSoat.filter(x => x.dung === true).length / mem.doiSoat.length) * 100)
+            : 0
+        },
         ly_do: pred.reasons
       };
 
@@ -288,9 +358,20 @@ export default {
         success: true,
         total: mem.history.length,
         history: mem.history.slice(0, 50).map(x => ({
-          phien: x.phien, d1: x.d1, d2: x.d2, d3: x.d3, tong: x.tong,
-          tx: x.tx === TAI ? 'T' : 'X', chan_le: x.chan_le
+          phien: x.phien,
+          d1: x.d1, d2: x.d2, d3: x.d3,
+          tong: x.tong,
+          tx: txShort(x.tx),
+          chan_le: x.chan_le
         }))
+      }, 200, request);
+    }
+
+    if (path === '/doisoat') {
+      return json({
+        success: true,
+        total: mem.doiSoat.length,
+        list: mem.doiSoat
       }, 200, request);
     }
 
