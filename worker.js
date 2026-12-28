@@ -1,13 +1,16 @@
 /**
- * ZEUSS TAIXIU API · Cloudflare Worker (Gọn + Đối soát)
- * Endpoint: GET /predict?mode=dice3
+ * ZEUSS TAIXIU API · Cloudflare Worker
+ * GET /predict?mode=dice3
  */
 
-const UPSTREAM = 'https://wtxmd52.tele68.com/v1/txmd5/sessions';
-const HISTORY_KEY = 'tx:history_v2';
-const HISTORY_MAX = 200;
+const BASE = 'https://wtxmd52.tele68.com/v1/txmd5/sessions';
+const AT = '925d326ab77116c2a46aa6dcce315fc5'; // at=...
+const JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjY2VzcyIsIm5pY2tOYW1lIjoia2ltZGF5ZSIsImFjY2Vzc1Rva2VuIjoiOTI1ZDMyNmFiNzcxMTZjMmE0NmFhNmRjY2UzMTVmYzUiLCJpc0xvZ2luIjp0cnVlLCJtb25leSI6MCwiaWQiOiI4Nzc0NTEwIiwidXNlcm5hbWUiOiJraW1uZXR2YyIsImlhdCI6MTc5ODQzMjMxMCwiZXhwIjoxNzk4NDYxMTEwfQ.xnhDFJUdCqDmzIHJZLjmghFylZA-EDtv9tZXaI05vhQ';
 
+const HISTORY_KEY = 'tx:history_v3';
+const HISTORY_MAX = 200;
 const TAI = 'TAI', XIU = 'XIU';
+
 const mem = {
   history: [], pending: null, loaded: false,
   cache: { t: 0, data: null }, lastErr: null
@@ -33,8 +36,8 @@ function getKv(env) { return env && (env.TX_KV || env.KEYS_KV || env.ZEUSS_KV) |
 function normalizeResult(r, mode = 'dice3') {
   if (r === TAI || r === XIU) return r;
   if (r === 'XI' || r === 'xi') return XIU;
-  if (r === 'X' || r === 'x' || String(r).toLowerCase().includes('xiu')) return XIU;
-  if (r === 'T' || r === 't' || String(r).toLowerCase().includes('tai')) return TAI;
+  if (r === 'X' || r === 'x') return XIU;
+  if (r === 'T' || r === 't') return TAI;
   const n = Number(r);
   if (Number.isNaN(n)) return null;
   if (mode === 'dice2') return n >= 8 ? TAI : XIU;
@@ -90,13 +93,21 @@ function taixiuPredict(history, mode = 'dice3') {
   return { bet, confidence, reasons, streak: s };
 }
 
-/* ============ FETCH & PARSE ============ */
+/* ============ FETCH ============ */
 async function fetchUpstream(force = false) {
   const now = Date.now();
   if (!force && mem.cache.data && now - mem.cache.t < 3000) return mem.cache.data;
+  const url = `${BASE}?cp=R&cl=R&pf=web&at=${AT}`;
   try {
-    const res = await fetch(UPSTREAM, {
-      headers: { 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' }
+    const res = await fetch(url, {
+      headers: {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${JWT}`,
+        'User-Agent': 'Mozilla/5.0',
+        'Referer': 'https://tele68.com/',
+        'Origin': 'https://tele68.com'
+      }
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
@@ -109,58 +120,42 @@ async function fetchUpstream(force = false) {
   }
 }
 
+/* ============ PARSE: id / dices / point / resultTruyenThong ============ */
 function parseSessions(raw) {
   if (!raw) return [];
-  let arr = [];
-  if (Array.isArray(raw)) arr = raw;
-  else if (Array.isArray(raw.data)) arr = raw.data;
-  else if (Array.isArray(raw.sessions)) arr = raw.sessions;
-  else if (raw.data && typeof raw.data === 'object') {
-    arr = Object.entries(raw.data).map(([k, v]) => Object.assign({ phien: k }, v));
-  } else if (raw.data?.sessions && Array.isArray(raw.data.sessions)) arr = raw.data.sessions;
-  else if (raw.data?.list && Array.isArray(raw.data.list)) arr = raw.data.list;
+  const arr = Array.isArray(raw.list) ? raw.list
+    : Array.isArray(raw.data) ? raw.data
+    : Array.isArray(raw) ? raw
+    : [];
 
-  if (!arr.length) {
-    const str = raw.lichsu_ || raw.history || raw.data?.lichsu_ || raw.data?.history;
-    if (typeof str === 'string' && /^[TX]+$/i.test(str.trim())) {
-      const s = str.trim().toUpperCase();
-      return s.split('').map((ch, i) => ({
-        phien: String(i + 1), d1: null, d2: null, d3: null,
-        tong: null, tx: ch, chan_le: null
-      }));
-    }
-  }
-
-  return arr.map((r, i) => {
+  return arr.map(r => {
     if (!r || typeof r !== 'object') return null;
-    const phien = r.phien ?? r.session ?? r.id ?? r.ma_phien ?? r.round ?? String(i + 1);
-    let d1 = r.d1 ?? r.dice1 ?? r.xuc_xac_1 ?? null;
-    let d2 = r.d2 ?? r.dice2 ?? r.xuc_xac_2 ?? null;
-    let d3 = r.d3 ?? r.dice3 ?? r.xuc_xac_3 ?? null;
-    if (Array.isArray(r.dice)) [d1, d2, d3] = r.dice;
-    if (Array.isArray(r.xuc_xac)) [d1, d2, d3] = r.xuc_xac;
 
-    let tong = r.tong ?? r.total ?? r.sum ?? null;
-    if (tong == null && d1 != null && d2 != null && d3 != null) {
-      tong = Number(d1) + Number(d2) + Number(d3);
+    const phien = r.id ?? r.phien ?? r.session ?? null;
+    let d1 = null, d2 = null, d3 = null;
+    if (Array.isArray(r.dices) && r.dices.length >= 3) {
+      d1 = Number(r.dices[0]); d2 = Number(r.dices[1]); d3 = Number(r.dices[2]);
+    } else if (Array.isArray(r.dice) && r.dice.length >= 3) {
+      d1 = Number(r.dice[0]); d2 = Number(r.dice[1]); d3 = Number(r.dice[2]);
     }
+
+    let tong = r.point ?? r.tong ?? r.total ?? null;
+    if (tong == null && d1 != null && d2 != null && d3 != null) tong = d1 + d2 + d3;
     tong = tong != null ? Number(tong) : null;
 
-    let txRaw = r.tx ?? r.ket_qua ?? r.result ?? null;
     let tx = null;
+    const txRaw = r.resultTruyenThong ?? r.tx ?? r.ket_qua ?? null;
     if (txRaw != null) {
       const s = String(txRaw).toUpperCase().trim();
-      if (s.startsWith('T')) tx = TAI;
-      else if (s.startsWith('X')) tx = XIU;
+      if (s === 'TAI' || s === 'T' || s === 'TÀI') tx = TAI;
+      else if (s === 'XIU' || s === 'X' || s === 'XỈU') tx = XIU;
     }
     if (!tx && tong != null) tx = tong >= 11 ? TAI : XIU;
     if (!tx) return null;
 
     return {
       phien: String(phien),
-      d1: d1 != null ? Number(d1) : null,
-      d2: d2 != null ? Number(d2) : null,
-      d3: d3 != null ? Number(d3) : null,
+      d1, d2, d3,
       tong,
       tx,
       chan_le: tong != null ? (tong % 2 === 0 ? 'CHAN' : 'LE') : null
@@ -183,7 +178,10 @@ async function loadKv(env) {
 async function saveKv(env, ctx) {
   const kv = getKv(env);
   if (!kv) return;
-  const payload = JSON.stringify({ history: mem.history.slice(0, HISTORY_MAX), pending: mem.pending });
+  const payload = JSON.stringify({
+    history: mem.history.slice(0, HISTORY_MAX),
+    pending: mem.pending
+  });
   const p = kv.put(HISTORY_KEY, payload, { expirationTtl: 7 * 86400 }).catch(() => {});
   if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
 }
@@ -193,13 +191,11 @@ function mergeSessions(sessions) {
   if (!sessions.length) return;
   const map = new Map(mem.history.map(h => [String(h.phien), h]));
   for (const s of sessions) {
-    const k = String(s.phien);
-    map.set(k, Object.assign({}, map.get(k) || {}, s));
+    map.set(String(s.phien), Object.assign({}, map.get(String(s.phien)) || {}, s));
   }
   const all = Array.from(map.values()).sort((a, b) => Number(b.phien) - Number(a.phien));
   mem.history = all.slice(0, HISTORY_MAX);
 }
-
 function settlePending() {
   if (!mem.pending) return;
   const latest = mem.history[0];
@@ -226,7 +222,13 @@ export default {
     settlePending();
 
     if (path === '/health') {
-      return json({ status: 'ok', history: mem.history.length, upstream_ok: !!raw, error: mem.lastErr }, 200, request);
+      return json({
+        status: 'ok',
+        history: mem.history.length,
+        upstream_ok: !!raw,
+        parsed_now: sessions.length,
+        error: mem.lastErr
+      }, 200, request);
     }
 
     if (path === '/predict') {
@@ -240,19 +242,13 @@ export default {
       const du_doan_tx = pred.bet === TAI ? 'T' : (pred.bet === XIU ? 'X' : null);
       const du_doan = pred.bet === TAI ? 'TÀI' : (pred.bet === XIU ? 'XỈU' : null);
 
-      let pendingOut = mem.pending;
       const isNewRound = !mem.pending || String(mem.pending.phien) !== nextPhien;
       if (isNewRound && du_doan_tx) {
         mem.pending = {
-          phien: nextPhien,
-          du_doan,
-          du_doan_tx,
+          phien: nextPhien, du_doan, du_doan_tx,
           tin_cay: pred.confidence,
-          trang_thai: '⏳ CHỜ KẾT QUẢ',
-          icon: '⏳',
-          ket_qua_tx: null
+          trang_thai: '⏳ CHỜ KẾT QUẢ', icon: '⏳', ket_qua_tx: null
         };
-        pendingOut = mem.pending;
       }
 
       const streakInfo = txStreak(seqOldToNew);
@@ -273,12 +269,12 @@ export default {
         d3: latest?.d3 ?? null,
         tong: latest?.tong ?? null,
         chan_le: latest?.chan_le ?? null,
-        cho_ket_qua: pendingOut ? {
-          icon: pendingOut.icon,
-          trang_thai: pendingOut.trang_thai,
-          phien: pendingOut.phien,
-          du_doan: pendingOut.du_doan,
-          ket_qua: pendingOut.ket_qua_tx
+        cho_ket_qua: mem.pending ? {
+          icon: mem.pending.icon,
+          trang_thai: mem.pending.trang_thai,
+          phien: mem.pending.phien,
+          du_doan: mem.pending.du_doan,
+          ket_qua: mem.pending.ket_qua_tx
         } : { icon: '⏳', trang_thai: '⏳ CHỜ KẾT QUẢ', phien: nextPhien, du_doan, ket_qua: null },
         ly_do: pred.reasons
       };
