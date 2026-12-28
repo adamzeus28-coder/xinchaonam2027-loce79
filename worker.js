@@ -26,9 +26,9 @@ const TABLES = {
     base: 'https://wtxmd52.tele68.com/v1/txmd5/sessions',
     at: '925d326ab77116c2a46aa6dcce315fc5',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjZXNzIiwibmlja05hbWUiOiJraW1kYXllIiwiYWNjZXNzVG9rZW4iOiI5MjVkMzI2YWI3NzExNmMyYTQ2YWE2ZGNjZTMxNWZjNSIsImlzTG9naW4iOnRydWUsIm1vbmV5IjowLCJpZCI6Ijg3NzQ1MTAiLCJ1c2VybmFtZSI6ImtpbW5ldHZjIiwiaWF0IjoxNzk4NDMyMzEwLCJleHAiOjE3OTg0NjExMTB9.xnhDFJUdCqDmzIHJZLjmghFylZA-EDtv9tZXaI05vhQ',
-    historyKey: 'tx:md5_history_v6',
-    doiSoatKey: 'tx:md5_doisoat_v6',
-    pendingKey: 'tx:md5_pending_v6',
+    historyKey: 'tx:md5_history_v7',
+    doiSoatKey: 'tx:md5_doisoat_v7',
+    pendingKey: 'tx:md5_pending_v7',
     gameUrl: 'https://play.lc79.cool',
   },
   hu: {
@@ -37,16 +37,16 @@ const TABLES = {
     base: 'https://wtx.tele68.com/v1/tx/sessions',
     at: '6487000255125a53a4053a09e0e6060a',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjY2VzcyIsIm5pY2tOYW1lIjoia2ltZGF5ZSIsImFjY2Vzc1Rva2VuIjoiNjQ4NzAwMDI1NTEyNWE1M2E0MDUzYTA5ZTBlNjA2MGEiLCJpc0xvZ2luIjp0cnVlLCJtb25leSI6MCwiaWQiOiI4Nzc0NTEwIiwidXNlcm5hbWUiOiJraW1uZXR2YyIsImlhdCI6MTc5ODQ1Nzk2OSwiZXhwIjoxNzk4NDg2NzY5fQ.k3TBE73vW96M9MgXtvSmiM3-txFtDCQeNb0GKn4c7YQ',
-    historyKey: 'tx:hu_history_v6',
-    doiSoatKey: 'tx:hu_doisoat_v6',
-    pendingKey: 'tx:hu_pending_v6',
+    historyKey: 'tx:hu_history_v7',
+    doiSoatKey: 'tx:hu_doisoat_v7',
+    pendingKey: 'tx:hu_pending_v7',
     gameUrl: 'https://play.lc79.cool',
   },
 };
 
 const HISTORY_MAX = 500;
 const DOI_SOAT_MAX = 50;
-const KV_TOKENS_KEY = 'tx:lc79_tokens_v6';
+const KV_TOKENS_KEY = 'tx:lc79_tokens_v7';
 const TAI = 'TAI', XIU = 'XIU';
 
 const memByTable = {
@@ -160,34 +160,44 @@ async function verifyToken(token, env, ctx, pathname = '', request = null, url =
     return { ok: false, status: 401, error: 'Thiếu token! Vui lòng truy cập kèm ?token=YOUR_TOKEN' };
   }
   await hydrateTokens(env);
-  const rec = tokenState.tokens[token];
+  let rec = tokenState.tokens[token];
+  const now = Date.now();
+
+  // Tự nhận diện token hợp lệ theo định dạng ZEUSS_... nếu chưa có trong KV (mở khóa cho đến khi hết hạn)
+  if (!rec && /^ZEUSS_[A-Za-z0-9_-]{6,64}$/.test(token)) {
+    rec = {
+      note: 'auto_detected',
+      scope: 'full_api',
+      maxDevices: 0,
+      devices: [],
+      limit: 0,
+      used: 0,
+      createdAt: now,
+      expiresAt: 0,
+      lastUsedAt: now,
+      revoked: false,
+      autoUnlocked: true,
+    };
+    tokenState.tokens[token] = rec;
+    tokenState.dirty = true;
+  }
+
   if (!rec) return { ok: false, status: 403, error: 'Token không hợp lệ!' };
   if (rec.revoked) return { ok: false, status: 403, error: 'Token đã bị thu hồi!' };
-  const now = Date.now();
   if (rec.expiresAt && now > rec.expiresAt) return { ok: false, status: 403, error: 'Token đã hết hạn!' };
-  if (rec.limit > 0 && rec.used >= rec.limit) return { ok: false, status: 429, error: 'Token đã hết lượt truy cập!' };
 
   if (!isScopeAllowed(rec.scope, pathname)) {
     return { ok: false, status: 403, error: 'Token không có quyền truy cập ' + pathname + ' (scope: ' + (rec.scope || 'full_api') + ')!' };
   }
 
-  // Kiểm tra thiết bị chỉ khi maxDevices > 0 (mặc định 0 = không khóa cứng thiết bị để tránh báo nhầm hết thiết bị)
-  const maxDevices = Number(rec.maxDevices || 0);
-  if (maxDevices > 0 && request && url) {
-    if (!Array.isArray(rec.devices)) rec.devices = [];
-    const dev = getDeviceId(request, url);
-    if (!rec.devices.includes(dev)) {
-      if (rec.devices.length >= maxDevices) {
-        return { ok: false, status: 403, error: 'Token đã hết thiết bị (' + rec.devices.length + '/' + maxDevices + ')!' };
-      }
-      rec.devices.push(dev);
-    }
+  // Ghi nhận thống kê lượt dùng (không khóa 429 khi polling UI để dùng đến khi hết hạn)
+  const isUiRoute = pathname.startsWith('/ui/');
+  if (!isUiRoute) {
+    rec.used = (rec.used || 0) + 1;
   }
-
-  rec.used = (rec.used || 0) + 1;
   rec.lastUsedAt = now;
   tokenState.dirty = true;
-  if ((rec.limit > 0 && rec.used >= rec.limit) || now - tokenState.lastFlushAt > 5000) {
+  if (now - tokenState.lastFlushAt > 5000) {
     const p = flushTokens(env, true);
     if (ctx?.waitUntil) ctx.waitUntil(p);
   }
@@ -685,7 +695,8 @@ const TABLE_NAMES = { md5: '🎯 TÀI XỈU MD5', hu: '🎯 TÀI XỈU HŨ' };
 let CURRENT_TABLE = '${tbl.id}';
 const params = new URLSearchParams(location.search);
 let token = params.get('token') || localStorage.getItem('zeuss_api_token') || '';
-if (params.get('token')) localStorage.setItem('zeuss_api_token', token);
+if (params.get('token')) { localStorage.setItem('zeuss_api_token', token); document.cookie = 'zeuss_api_token=' + encodeURIComponent(token) + ';path=/;max-age=2592000;SameSite=Lax'; }
+if (!token) { const m = document.cookie.match(/(?:^|;\s*)zeuss_api_token=([^;]+)/); if (m) token = decodeURIComponent(m[1]); }
 let lastSuccess = 0, lastErr = '', reqSeq = 0;
 const $ = id => document.getElementById(id);
 window.switchTable = function(id){
@@ -974,7 +985,7 @@ async function handlePredict(tbl, env, ctx, force) {
     success: true,
     table: tbl.id,
     table_name: tbl.name,
-    algo: 'ensemble-v6-16strat',
+    algo: 'ensemble-v7-16strat',
     offline_mode: mem.offlineMode,
     latency_ms: mem.lastLatencyMs,
     regime,
@@ -1091,7 +1102,7 @@ export default {
 
     if (pathname === '/health') {
       return json({
-        status: 'ok', algo: 'ensemble-v6-16strat',
+        status: 'ok', algo: 'ensemble-v7-16strat',
         md5: { history: memByTable.md5.history.length, offline_mode: memByTable.md5.offlineMode, latency_ms: memByTable.md5.lastLatencyMs, err: memByTable.md5.lastErr },
         hu:  { history: memByTable.hu.history.length,  offline_mode: memByTable.hu.offlineMode,  latency_ms: memByTable.hu.lastLatencyMs,  err: memByTable.hu.lastErr },
       });
