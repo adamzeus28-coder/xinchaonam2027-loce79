@@ -1,0 +1,14 @@
+name = "xinchaonam2027-loce79"
+main = "worker.js"
+compatibility_date = "2024-12-01"
+
+# KV binding - TẠO KV TRƯỚC BẰNG LỆNH:
+# wrangler kv:namespace create "TX_KV"
+# Rồi paste id bên dưới
+[[kv_namespaces]]
+binding = "TX_KV"
+id = "PASTE_KV_ID_HERE"
+
+# Secret (không commit file này)
+[vars]
+# ADMIN_KEY = "đặt trong dashboard, không để đây"
