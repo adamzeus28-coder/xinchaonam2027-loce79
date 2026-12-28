@@ -29,7 +29,7 @@ function json(obj, status = 200, req = null) {
 }
 function getKv(env) { return env && (env.TX_KV || env.KEYS_KV || env.ZEUSS_KV) || null; }
 
-/* ============ THUẬT TOÁN (GIỮ NGUYÊN) ============ */
+/* ============ THUẬT TOÁN ============ */
 function normalizeResult(r, mode = 'dice3') {
   if (r === TAI || r === XIU) return r;
   if (r === 'XI' || r === 'xi') return XIU;
@@ -57,13 +57,11 @@ function taixiuPredict(history, mode = 'dice3') {
   const reasons = [];
   const s = txStreak(seq);
 
-  // 1. Bệt >= 3
   if (s.len >= 3) {
     const w = Math.min(35, (s.len - 2) * 10);
     if (s.side === TAI) { scoreT += w; reasons.push(`bệt TÀI x${s.len} (+${w} T)`); }
     else { scoreX += w; reasons.push(`bệt XỈU x${s.len} (+${w} X)`); }
   }
-  // 2. Nhảy 1-1
   if (seq.length >= 4) {
     const l4 = seq.slice(-4);
     if (l4[0] !== l4[1] && l4[1] !== l4[2] && l4[2] !== l4[3]) {
@@ -72,7 +70,6 @@ function taixiuPredict(history, mode = 'dice3') {
       else { scoreX += 22; reasons.push('cầu 1-1 (+22 XỈU)'); }
     }
   }
-  // 3. Cầu 2-2
   if (seq.length >= 6) {
     const l6 = seq.slice(-6);
     if (l6[0] === l6[1] && l6[1] !== l6[2] && l6[2] === l6[3] && l6[3] !== l6[4] && l6[4] === l6[5]) {
@@ -81,7 +78,6 @@ function taixiuPredict(history, mode = 'dice3') {
       else { scoreX += 20; reasons.push('cầu 2-2 (+20 XỈU)'); }
     }
   }
-  // 4. Hồi quy
   if (seq.length >= 10) {
     const diff = taiCount - xiuCount;
     const w = Math.min(15, Math.abs(diff) * 1.5);
@@ -124,7 +120,6 @@ function parseSessions(raw) {
   } else if (raw.data?.sessions && Array.isArray(raw.data.sessions)) arr = raw.data.sessions;
   else if (raw.data?.list && Array.isArray(raw.data.list)) arr = raw.data.list;
 
-  // Nếu API trả chuỗi TX (vd: "XIXITAI...")
   if (!arr.length) {
     const str = raw.lichsu_ || raw.history || raw.data?.lichsu_ || raw.data?.history;
     if (typeof str === 'string' && /^[TX]+$/i.test(str.trim())) {
@@ -205,7 +200,6 @@ function mergeSessions(sessions) {
   mem.history = all.slice(0, HISTORY_MAX);
 }
 
-// Kiểm tra phiên pending đã có kết quả chưa -> đánh dấu ĐÚNG / SAI
 function settlePending() {
   if (!mem.pending) return;
   const latest = mem.history[0];
@@ -215,7 +209,6 @@ function settlePending() {
     mem.pending.ket_qua_tx = actual;
     mem.pending.trang_thai = (actual === mem.pending.du_doan_tx) ? '✅ ĐÚNG' : '❌ SAI';
     mem.pending.icon = (actual === mem.pending.du_doan_tx) ? '✅' : '❌';
-    mem.pending = mem.pending; // giữ lại để hiển thị
   }
 }
 
@@ -239,7 +232,6 @@ export default {
     if (path === '/predict') {
       const mode = (url.searchParams.get('mode') || 'dice3').toLowerCase();
       const latest = mem.history[0] || null;
-      const prev = mem.history[1] || null;
       const seqNewToOld = mem.history.map(x => x.tx);
       const seqOldToNew = seqNewToOld.slice().reverse();
       const pred = taixiuPredict(seqOldToNew, mode);
@@ -248,7 +240,6 @@ export default {
       const du_doan_tx = pred.bet === TAI ? 'T' : (pred.bet === XIU ? 'X' : null);
       const du_doan = pred.bet === TAI ? 'TÀI' : (pred.bet === XIU ? 'XỈU' : null);
 
-      // Nếu chưa có pending cho phiên nextPhien này -> tạo mới (⏳)
       let pendingOut = mem.pending;
       const isNewRound = !mem.pending || String(mem.pending.phien) !== nextPhien;
       if (isNewRound && du_doan_tx) {
@@ -271,12 +262,12 @@ export default {
 
       const response = {
         success: true,
-        phien_#: nextPhien,
+        "phien_#": nextPhien,
         lichsu_: seqNewToOld.join(''),
         cau_hien_tai,
         du_doan,
         tin_cay: pred.confidence,
-        phien_truoc_#: latest ? latest.phien : null,
+        "phien_truoc_#": latest ? latest.phien : null,
         d1: latest?.d1 ?? null,
         d2: latest?.d2 ?? null,
         d3: latest?.d3 ?? null,
