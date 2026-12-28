@@ -26,9 +26,9 @@ const TABLES = {
     base: 'https://wtxmd52.tele68.com/v1/txmd5/sessions',
     at: '925d326ab77116c2a46aa6dcce315fc5',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjZXNzIiwibmlja05hbWUiOiJraW1kYXllIiwiYWNjZXNzVG9rZW4iOiI5MjVkMzI2YWI3NzExNmMyYTQ2YWE2ZGNjZTMxNWZjNSIsImlzTG9naW4iOnRydWUsIm1vbmV5IjowLCJpZCI6Ijg3NzQ1MTAiLCJ1c2VybmFtZSI6ImtpbW5ldHZjIiwiaWF0IjoxNzk4NDMyMzEwLCJleHAiOjE3OTg0NjExMTB9.xnhDFJUdCqDmzIHJZLjmghFylZA-EDtv9tZXaI05vhQ',
-    historyKey: 'tx:md5_history_v7',
-    doiSoatKey: 'tx:md5_doisoat_v7',
-    pendingKey: 'tx:md5_pending_v7',
+    historyKey: 'tx:md5_history_v8',
+    doiSoatKey: 'tx:md5_doisoat_v8',
+    pendingKey: 'tx:md5_pending_v8',
     gameUrl: 'https://play.lc79.cool',
   },
   hu: {
@@ -37,16 +37,16 @@ const TABLES = {
     base: 'https://wtx.tele68.com/v1/tx/sessions',
     at: '6487000255125a53a4053a09e0e6060a',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjY2VzcyIsIm5pY2tOYW1lIjoia2ltZGF5ZSIsImFjY2Vzc1Rva2VuIjoiNjQ4NzAwMDI1NTEyNWE1M2E0MDUzYTA5ZTBlNjA2MGEiLCJpc0xvZ2luIjp0cnVlLCJtb25leSI6MCwiaWQiOiI4Nzc0NTEwIiwidXNlcm5hbWUiOiJraW1uZXR2YyIsImlhdCI6MTc5ODQ1Nzk2OSwiZXhwIjoxNzk4NDg2NzY5fQ.k3TBE73vW96M9MgXtvSmiM3-txFtDCQeNb0GKn4c7YQ',
-    historyKey: 'tx:hu_history_v7',
-    doiSoatKey: 'tx:hu_doisoat_v7',
-    pendingKey: 'tx:hu_pending_v7',
+    historyKey: 'tx:hu_history_v8',
+    doiSoatKey: 'tx:hu_doisoat_v8',
+    pendingKey: 'tx:hu_pending_v8',
     gameUrl: 'https://play.lc79.cool',
   },
 };
 
 const HISTORY_MAX = 500;
 const DOI_SOAT_MAX = 50;
-const KV_TOKENS_KEY = 'tx:lc79_tokens_v7';
+const KV_TOKENS_KEY = 'tx:lc79_tokens_v8';
 const TAI = 'TAI', XIU = 'XIU';
 
 const memByTable = {
@@ -139,11 +139,11 @@ function isScopeAllowed(scope, pathname) {
   if (sc === 'full_api') return true;
   if (sc === 'predict_hu') return pathname === '/predict/hu';
   if (sc === 'predict_md5') return pathname === '/predict/md5';
-  if (sc === 'ui_md5') return pathname === '/ui/md5';
-  if (sc === 'ui_hu') return pathname === '/ui/hu';
-  if (sc === 'ui_vinhvien') return pathname === '/ui/vinhvien';
+  if (sc === 'ui_md5') return pathname === '/ui/md5' || pathname === '/predict/md5';
+  if (sc === 'ui_hu') return pathname === '/ui/hu' || pathname === '/predict/hu';
+  if (sc === 'ui_vinhvien') return pathname === '/ui/vinhvien' || pathname === '/predict/md5' || pathname === '/predict/hu';
   if (sc === 'full_predict') return pathname === '/predict/md5' || pathname === '/predict/hu';
-  if (sc === 'full_ui') return pathname === '/ui/md5' || pathname === '/ui/hu' || pathname === '/ui/vinhvien';
+  if (sc === 'full_ui') return pathname === '/ui/md5' || pathname === '/ui/hu' || pathname === '/ui/vinhvien' || pathname === '/predict/md5' || pathname === '/predict/hu';
   return false;
 }
 
@@ -155,33 +155,41 @@ function getDeviceId(request, url) {
   return ip ? (ip + '|' + ua) : ua;
 }
 
+async function hashDeviceId(raw) {
+  const data = new TextEncoder().encode(raw);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 24);
+}
+
+async function getDeviceFingerprint(request, url) {
+  const explicit = (request.headers.get('x-device-id') || url.searchParams.get('device_id') || '').trim();
+  if (explicit) return 'dev:' + explicit.slice(0, 80);
+  const ip = (request.headers.get('cf-connecting-ip') || '').trim();
+  const ua = (request.headers.get('user-agent') || '').trim();
+  const raw = (ip || 'noip') + '|' + (ua || 'noua');
+  return 'fp:' + await hashDeviceId(raw);
+}
+
 async function verifyToken(token, env, ctx, pathname = '', request = null, url = null) {
   if (!token) {
     return { ok: false, status: 401, error: 'Thiếu token! Vui lòng truy cập kèm ?token=YOUR_TOKEN' };
   }
-  await hydrateTokens(env);
-  let rec = tokenState.tokens[token];
-  const now = Date.now();
-
-  // Tự nhận diện token hợp lệ theo định dạng ZEUSS_... nếu chưa có trong KV (mở khóa cho đến khi hết hạn)
-  if (!rec && /^ZEUSS_[A-Za-z0-9_-]{6,64}$/.test(token)) {
-    rec = {
-      note: 'auto_detected',
-      scope: 'full_api',
-      maxDevices: 0,
-      devices: [],
-      limit: 0,
-      used: 0,
-      createdAt: now,
-      expiresAt: 0,
-      lastUsedAt: now,
-      revoked: false,
-      autoUnlocked: true,
-    };
-    tokenState.tokens[token] = rec;
-    tokenState.dirty = true;
+  // Luôn đọc KV mới nhất để chống race condition giữa các máy
+  const kv = getKv(env);
+  if (kv) {
+    try {
+      const saved = await kv.get(KV_TOKENS_KEY, { type: 'json' });
+      if (saved && typeof saved === 'object') {
+        tokenState.tokens = saved;
+        tokenState.hydrated = true;
+      }
+    } catch (_) {}
+  } else {
+    await hydrateTokens(env);
   }
 
+  const rec = tokenState.tokens[token];
+  const now = Date.now();
   if (!rec) return { ok: false, status: 403, error: 'Token không hợp lệ!' };
   if (rec.revoked) return { ok: false, status: 403, error: 'Token đã bị thu hồi!' };
   if (rec.expiresAt && now > rec.expiresAt) return { ok: false, status: 403, error: 'Token đã hết hạn!' };
@@ -190,7 +198,22 @@ async function verifyToken(token, env, ctx, pathname = '', request = null, url =
     return { ok: false, status: 403, error: 'Token không có quyền truy cập ' + pathname + ' (scope: ' + (rec.scope || 'full_api') + ')!' };
   }
 
-  // Ghi nhận thống kê lượt dùng (không khóa 429 khi polling UI để dùng đến khi hết hạn)
+  // Kiểm tra giới hạn thiết bị nghiêm ngặt khi maxDevices > 0
+  const maxDevices = Number(rec.maxDevices || 0);
+  if (maxDevices > 0 && request && url) {
+    if (!Array.isArray(rec.devices)) rec.devices = [];
+    const devFp = await getDeviceFingerprint(request, url);
+    if (!rec.devices.includes(devFp)) {
+      if (rec.devices.length >= maxDevices) {
+        return { ok: false, status: 403, error: 'Token đã đạt giới hạn thiết bị (' + rec.devices.length + '/' + maxDevices + ')!' };
+      }
+      rec.devices.push(devFp);
+      rec.lastUsedAt = now;
+      tokenState.dirty = true;
+      await flushTokens(env, true);
+    }
+  }
+
   const isUiRoute = pathname.startsWith('/ui/');
   if (!isUiRoute) {
     rec.used = (rec.used || 0) + 1;
@@ -833,7 +856,7 @@ function adminHtml() {
           </select>
         </div>
         <div><label>Giới hạn lượt (0 = ∞)</label><input id="limit" type="number" min="0" value="1000"></div>
-        <div><label>Giới hạn thiết bị (0 = ∞)</label><input id="maxDevices" type="number" min="0" value="0"></div>
+        <div><label>Giới hạn thiết bị (0 = ∞)</label><input id="maxDevices" type="number" min="0" value="1"></div>
         <div><label>Hết hạn (0 = ∞)</label><input id="expVal" type="number" min="0" value="24"></div>
         <div><label>Đơn vị</label>
           <select id="expUnit">
@@ -985,7 +1008,7 @@ async function handlePredict(tbl, env, ctx, force) {
     success: true,
     table: tbl.id,
     table_name: tbl.name,
-    algo: 'ensemble-v7-16strat',
+    algo: 'ensemble-v8-16strat',
     offline_mode: mem.offlineMode,
     latency_ms: mem.lastLatencyMs,
     regime,
@@ -1102,7 +1125,7 @@ export default {
 
     if (pathname === '/health') {
       return json({
-        status: 'ok', algo: 'ensemble-v7-16strat',
+        status: 'ok', algo: 'ensemble-v8-16strat',
         md5: { history: memByTable.md5.history.length, offline_mode: memByTable.md5.offlineMode, latency_ms: memByTable.md5.lastLatencyMs, err: memByTable.md5.lastErr },
         hu:  { history: memByTable.hu.history.length,  offline_mode: memByTable.hu.offlineMode,  latency_ms: memByTable.hu.lastLatencyMs,  err: memByTable.hu.lastErr },
       });
