@@ -26,9 +26,9 @@ const TABLES = {
     base: 'https://wtxmd52.tele68.com/v1/txmd5/sessions',
     at: '925d326ab77116c2a46aa6dcce315fc5',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjZXNzIiwibmlja05hbWUiOiJraW1kYXllIiwiYWNjZXNzVG9rZW4iOiI5MjVkMzI2YWI3NzExNmMyYTQ2YWE2ZGNjZTMxNWZjNSIsImlzTG9naW4iOnRydWUsIm1vbmV5IjowLCJpZCI6Ijg3NzQ1MTAiLCJ1c2VybmFtZSI6ImtpbW5ldHZjIiwiaWF0IjoxNzk4NDMyMzEwLCJleHAiOjE3OTg0NjExMTB9.xnhDFJUdCqDmzIHJZLjmghFylZA-EDtv9tZXaI05vhQ',
-    historyKey: 'tx:md5_history_v5',
-    doiSoatKey: 'tx:md5_doisoat_v5',
-    pendingKey: 'tx:md5_pending_v5',
+    historyKey: 'tx:md5_history_v6',
+    doiSoatKey: 'tx:md5_doisoat_v6',
+    pendingKey: 'tx:md5_pending_v6',
     gameUrl: 'https://play.lc79.cool',
   },
   hu: {
@@ -37,16 +37,16 @@ const TABLES = {
     base: 'https://wtx.tele68.com/v1/tx/sessions',
     at: '6487000255125a53a4053a09e0e6060a',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjY2VzcyIsIm5pY2tOYW1lIjoia2ltZGF5ZSIsImFjY2Vzc1Rva2VuIjoiNjQ4NzAwMDI1NTEyNWE1M2E0MDUzYTA5ZTBlNjA2MGEiLCJpc0xvZ2luIjp0cnVlLCJtb25leSI6MCwiaWQiOiI4Nzc0NTEwIiwidXNlcm5hbWUiOiJraW1uZXR2YyIsImlhdCI6MTc5ODQ1Nzk2OSwiZXhwIjoxNzk4NDg2NzY5fQ.k3TBE73vW96M9MgXtvSmiM3-txFtDCQeNb0GKn4c7YQ',
-    historyKey: 'tx:hu_history_v5',
-    doiSoatKey: 'tx:hu_doisoat_v5',
-    pendingKey: 'tx:hu_pending_v5',
+    historyKey: 'tx:hu_history_v6',
+    doiSoatKey: 'tx:hu_doisoat_v6',
+    pendingKey: 'tx:hu_pending_v6',
     gameUrl: 'https://play.lc79.cool',
   },
 };
 
 const HISTORY_MAX = 500;
 const DOI_SOAT_MAX = 50;
-const KV_TOKENS_KEY = 'tx:lc79_tokens_v5';
+const KV_TOKENS_KEY = 'tx:lc79_tokens_v6';
 const TAI = 'TAI', XIU = 'XIU';
 
 const memByTable = {
@@ -134,7 +134,28 @@ function parsePathAndToken(url, request) {
   }
   return { pathname, token };
 }
-async function verifyToken(token, env, ctx, pathname = '') {
+function isScopeAllowed(scope, pathname) {
+  const sc = scope || 'full_api';
+  if (sc === 'full_api') return true;
+  if (sc === 'predict_hu') return pathname === '/predict/hu';
+  if (sc === 'predict_md5') return pathname === '/predict/md5';
+  if (sc === 'ui_md5') return pathname === '/ui/md5';
+  if (sc === 'ui_hu') return pathname === '/ui/hu';
+  if (sc === 'ui_vinhvien') return pathname === '/ui/vinhvien';
+  if (sc === 'full_predict') return pathname === '/predict/md5' || pathname === '/predict/hu';
+  if (sc === 'full_ui') return pathname === '/ui/md5' || pathname === '/ui/hu' || pathname === '/ui/vinhvien';
+  return false;
+}
+
+function getDeviceId(request, url) {
+  const explicit = (request.headers.get('x-device-id') || url.searchParams.get('device_id') || '').trim();
+  if (explicit) return explicit.slice(0, 80);
+  const ua = (request.headers.get('user-agent') || 'unknown').slice(0, 120);
+  const ip = (request.headers.get('cf-connecting-ip') || '').slice(0, 45);
+  return ip ? (ip + '|' + ua) : ua;
+}
+
+async function verifyToken(token, env, ctx, pathname = '', request = null, url = null) {
   if (!token) {
     return { ok: false, status: 401, error: 'Thiếu token! Vui lòng truy cập kèm ?token=YOUR_TOKEN' };
   }
@@ -146,9 +167,21 @@ async function verifyToken(token, env, ctx, pathname = '') {
   if (rec.expiresAt && now > rec.expiresAt) return { ok: false, status: 403, error: 'Token đã hết hạn!' };
   if (rec.limit > 0 && rec.used >= rec.limit) return { ok: false, status: 429, error: 'Token đã hết lượt truy cập!' };
 
-  // Cho phép /ui/vinhvien chỉ khi token có scope vinhvien hoặc all/admin
-  if (pathname === '/ui/vinhvien' && rec.scope && rec.scope !== 'vinhvien' && rec.scope !== 'all') {
-    return { ok: false, status: 403, error: 'Token này không có quyền truy cập /ui/vinhvien!' };
+  if (!isScopeAllowed(rec.scope, pathname)) {
+    return { ok: false, status: 403, error: 'Token không có quyền truy cập ' + pathname + ' (scope: ' + (rec.scope || 'full_api') + ')!' };
+  }
+
+  // Kiểm tra thiết bị chỉ khi maxDevices > 0 (mặc định 0 = không khóa cứng thiết bị để tránh báo nhầm hết thiết bị)
+  const maxDevices = Number(rec.maxDevices || 0);
+  if (maxDevices > 0 && request && url) {
+    if (!Array.isArray(rec.devices)) rec.devices = [];
+    const dev = getDeviceId(request, url);
+    if (!rec.devices.includes(dev)) {
+      if (rec.devices.length >= maxDevices) {
+        return { ok: false, status: 403, error: 'Token đã hết thiết bị (' + rec.devices.length + '/' + maxDevices + ')!' };
+      }
+      rec.devices.push(dev);
+    }
   }
 
   rec.used = (rec.used || 0) + 1;
@@ -729,91 +762,131 @@ function adminHtml() {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ZEUSS LC79 · Token Forge</title>
+<title>ZEUSS LC79 · Admin Gate</title>
 <style>
-  :root{--mc:'Press Start 2P','VT323','Courier New',monospace;--gold:#fbbf24;--red:#ef4444;--green:#4ade80}
+  :root{--mc:'Press Start 2P','VT323','Courier New',monospace;--gold:#fbbf24;--red:#ef4444}
   *{box-sizing:border-box;font-family:var(--mc)}
   body{margin:0;padding:20px;min-height:100vh;background:radial-gradient(circle at 20% 0%,#450a18 0%,#140819 52%,#06040a 100%);color:#f8fafc;overflow-x:hidden}
   #snowCanvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;opacity:.75}
-  .wrap{position:relative;z-index:2;max-width:920px;margin:0 auto}
+  .wrap{position:relative;z-index:2;max-width:940px;margin:0 auto}
   .card{background:linear-gradient(155deg,rgba(255,255,255,.11) 0%,rgba(22,10,28,.9) 45%,rgba(36,8,16,.92) 100%);border:2px solid rgba(251,191,36,.42);border-radius:14px;padding:18px;margin-bottom:16px;box-shadow:0 12px 34px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.22);backdrop-filter:blur(10px)}
-  h1{margin:0 0 8px;font-size:15px;color:var(--gold);text-shadow:0 0 14px rgba(251,191,36,.45),0 3px 0 #450a0a;letter-spacing:.8px}
-  p.sub{margin:0 0 14px;color:#cbd5e1;font-size:9px;line-height:1.8;text-shadow:0 1px 0 #000}
-  label{display:block;font-size:8.5px;color:#fde68a;margin:10px 0 5px;text-shadow:0 1px 0 #000}
-  input,select{width:100%;padding:10px 11px;border-radius:8px;border:1px solid rgba(251,191,36,.35);background:rgba(8,5,14,.88);color:#fff;font-size:10px;box-shadow:inset 0 2px 6px rgba(0,0,0,.6)}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px}
-  button{margin-top:12px;padding:10px 14px;border:1px solid rgba(255,255,255,.28);border-radius:8px;background:linear-gradient(180deg,#ff4d4d 0%,#991b1b 100%);color:#fff;cursor:pointer;font-size:9px;text-shadow:0 2px 0 #000;box-shadow:0 4px 14px rgba(239,68,68,.38),inset 0 1px 0 rgba(255,255,255,.35)}
+  h1{margin:0 0 10px;font-size:14px;color:var(--gold);text-shadow:0 0 14px rgba(251,191,36,.45),0 3px 0 #450a0a;letter-spacing:.8px}
+  p.sub{margin:0 0 14px;color:#cbd5e1;font-size:8.5px;line-height:1.8;text-shadow:0 1px 0 #000}
+  label{display:block;font-size:8px;color:#fde68a;margin:10px 0 5px;text-shadow:0 1px 0 #000}
+  input,select{width:100%;padding:10px 11px;border-radius:8px;border:1px solid rgba(251,191,36,.35);background:rgba(8,5,14,.88);color:#fff;font-size:9.5px;box-shadow:inset 0 2px 6px rgba(0,0,0,.6)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+  button{margin-top:12px;padding:10px 14px;border:1px solid rgba(255,255,255,.28);border-radius:8px;background:linear-gradient(180deg,#ff4d4d 0%,#991b1b 100%);color:#fff;cursor:pointer;font-size:8.5px;text-shadow:0 2px 0 #000;box-shadow:0 4px 14px rgba(239,68,68,.38),inset 0 1px 0 rgba(255,255,255,.35)}
   button:hover{filter:brightness(1.08)}
   button.sec{background:linear-gradient(180deg,#334155 0%,#0f172a 100%);margin-left:6px}
-  button.danger{background:linear-gradient(180deg,#dc2626 0%,#7f1d1d 100%);padding:6px 8px;font-size:8px;margin:0}
-  button.copy{background:linear-gradient(180deg,#2563eb 0%,#1e3a8a 100%);padding:6px 8px;font-size:8px;margin:0 4px 0 0}
-  .out{margin-top:12px;padding:12px;border-radius:8px;background:rgba(6,4,12,.92);border:1px solid rgba(74,222,128,.45);font-size:8.5px;line-height:1.9;word-break:break-all;display:none}
-  table{width:100%;border-collapse:collapse;font-size:8px;margin-top:8px}
+  button.danger{background:linear-gradient(180deg,#dc2626 0%,#7f1d1d 100%);padding:6px 8px;font-size:7.5px;margin:0}
+  button.copy{background:linear-gradient(180deg,#2563eb 0%,#1e3a8a 100%);padding:6px 8px;font-size:7.5px;margin:0 4px 0 0}
+  .out{margin-top:12px;padding:12px;border-radius:8px;background:rgba(6,4,12,.92);border:1px solid rgba(74,222,128,.45);font-size:8px;line-height:1.9;word-break:break-all;display:none}
+  table{width:100%;border-collapse:collapse;font-size:7.5px;margin-top:8px}
   th,td{padding:8px 6px;border-bottom:1px solid rgba(255,255,255,.12);text-align:left}
   th{color:var(--gold)}
-  .badge{padding:3px 7px;border-radius:999px;font-size:7.5px}
+  .badge{padding:3px 7px;border-radius:999px;font-size:7px}
   .ok{background:#065f46;color:#6ee7b7}.exp{background:#7f1d1d;color:#fca5a5}
   code{color:#fde68a;text-shadow:0 1px 0 #000}
+  #adminPanel{display:none}
+  .err{color:#ff5f5f;font-size:8.5px;margin-top:8px;text-shadow:0 1px 0 #000}
 </style>
 </head>
 <body>
 <canvas id="snowCanvas"></canvas>
 <div class="wrap">
-  <div class="card">
-    <h1>⚔️ ZEUSS LC79 · TOKEN FORGE</h1>
-    <p class="sub">Tất cả route (<code>/</code>, <code>/ui/md5</code>, <code>/ui/hu</code>, <code>/ui/vinhvien</code>, <code>/predict/*</code>) đều yêu cầu <code>?token=TOKEN</code>.</p>
+  <div class="card" id="gateCard">
+    <h1>🔐 ZEUSS LC79 · XÁC MINH ADMIN</h1>
+    <p class="sub">Nhập mật khẩu Admin để mở khóa giao diện tạo và quản lý token.</p>
     <label>Mật khẩu Admin</label>
-    <input id="pass" type="password" placeholder="Nhập ADMIN_PASSWORD">
-    <div class="grid">
-      <div><label>Ghi chú / Khách</label><input id="note" type="text" placeholder="vd: vip_vinhvien"></div>
-      <div><label>Quyền (Scope)</label>
-        <select id="scope">
-          <option value="all" selected>ALL (MD5 + HŨ + VINHVIEN)</option>
-          <option value="vinhvien">VINHVIEN (Cả 2 UI + API)</option>
-        </select>
-      </div>
-      <div><label>Giới hạn lượt (0 = ∞)</label><input id="limit" type="number" min="0" value="1000"></div>
-      <div><label>Hết hạn (0 = ∞)</label><input id="expVal" type="number" min="0" value="24"></div>
-      <div><label>Đơn vị</label>
-        <select id="expUnit">
-          <option value="60000">Phút</option>
-          <option value="3600000" selected>Giờ</option>
-          <option value="86400000">Ngày</option>
-        </select>
-      </div>
-    </div>
-    <label>Token tùy chỉnh (để trống = random)</label>
-    <input id="customToken" type="text" placeholder="ZEUSS_...">
-    <button onclick="createToken()">+ TẠO TOKEN</button>
-    <button class="sec" onclick="loadTokens()">DANH SÁCH</button>
-    <div id="out" class="out"></div>
+    <input id="pass" type="password" placeholder="Nhập ADMIN_PASSWORD" onkeydown="if(event.key==='Enter')unlockAdmin()">
+    <button onclick="unlockAdmin()">MỞ KHÓA</button>
+    <div class="err" id="gateErr"></div>
   </div>
-  <div class="card">
-    <h1>📜 DANH SÁCH TOKEN</h1>
-    <div id="listWrap"><p class="sub">Nhập mật khẩu Admin và bấm DANH SÁCH.</p></div>
+
+  <div id="adminPanel">
+    <div class="card">
+      <h1>⚔️ ZEUSS LC79 · TOKEN FORGE</h1>
+      <p class="sub">Đã mở khóa. Chọn quyền (Scope) phù hợp cho từng khách.</p>
+      <div class="grid">
+        <div><label>Ghi chú / Khách</label><input id="note" type="text" placeholder="vd: khach_vip"></div>
+        <div><label>Quyền (Scope)</label>
+          <select id="scope">
+            <option value="full_api" selected>1. FULL QUYỀN API</option>
+            <option value="predict_hu">2. CHỈ /predict/hu</option>
+            <option value="predict_md5">3. CHỈ /predict/md5</option>
+            <option value="ui_md5">4A. CHỈ /ui/md5</option>
+            <option value="ui_hu">4B. CHỈ /ui/hu</option>
+            <option value="ui_vinhvien">5. CHỈ /ui/vinhvien</option>
+            <option value="full_predict">6. FULL QUYỀN PREDICT</option>
+            <option value="full_ui">7. FULL QUYỀN UI</option>
+          </select>
+        </div>
+        <div><label>Giới hạn lượt (0 = ∞)</label><input id="limit" type="number" min="0" value="1000"></div>
+        <div><label>Giới hạn thiết bị (0 = ∞)</label><input id="maxDevices" type="number" min="0" value="0"></div>
+        <div><label>Hết hạn (0 = ∞)</label><input id="expVal" type="number" min="0" value="24"></div>
+        <div><label>Đơn vị</label>
+          <select id="expUnit">
+            <option value="60000">Phút</option>
+            <option value="3600000" selected>Giờ</option>
+            <option value="86400000">Ngày</option>
+          </select>
+        </div>
+      </div>
+      <label>Token tùy chỉnh (để trống = random)</label>
+      <input id="customToken" type="text" placeholder="ZEUSS_...">
+      <button onclick="createToken()">+ TẠO TOKEN</button>
+      <button class="sec" onclick="loadTokens()">TẢI LẠI</button>
+      <button class="sec" onclick="lockAdmin()">KHÓA LẠI</button>
+      <div id="out" class="out"></div>
+    </div>
+    <div class="card">
+      <h1>📜 DANH SÁCH TOKEN</h1>
+      <div id="listWrap"></div>
+    </div>
   </div>
 </div>
 <script>
 const origin = location.origin;
+let ADMIN_PASS = '';
+
+async function unlockAdmin(){
+  const p = document.getElementById('pass').value.trim();
+  const errEl = document.getElementById('gateErr');
+  errEl.textContent = '';
+  if (!p) { errEl.textContent = 'Vui lòng nhập mật khẩu!'; return; }
+  const res = await fetch('/token/zeuss/lc79/list', { headers: { 'x-admin-password': p } });
+  const data = await res.json();
+  if (!res.ok || !data.ok) { errEl.textContent = data.error || 'Sai mật khẩu!'; return; }
+  ADMIN_PASS = p;
+  document.getElementById('gateCard').style.display = 'none';
+  document.getElementById('adminPanel').style.display = 'block';
+  renderTokens(data.tokens || {});
+}
+function lockAdmin(){
+  ADMIN_PASS = '';
+  document.getElementById('pass').value = '';
+  document.getElementById('adminPanel').style.display = 'none';
+  document.getElementById('gateCard').style.display = 'block';
+}
 async function createToken(){
-  const pass = document.getElementById('pass').value.trim();
   const note = document.getElementById('note').value.trim();
   const scope = document.getElementById('scope').value;
   const limit = Number(document.getElementById('limit').value || 0);
+  const maxDevices = Number(document.getElementById('maxDevices').value || 0);
   const expVal = Number(document.getElementById('expVal').value || 0);
   const expUnit = Number(document.getElementById('expUnit').value || 3600000);
   const customToken = document.getElementById('customToken').value.trim();
   const res = await fetch('/token/zeuss/lc79/create', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-admin-password': pass },
-    body: JSON.stringify({ note, scope, limit, ttlMs: expVal > 0 ? expVal * expUnit : 0, customToken })
+    headers: { 'Content-Type': 'application/json', 'x-admin-password': ADMIN_PASS },
+    body: JSON.stringify({ note, scope, limit, maxDevices, ttlMs: expVal > 0 ? expVal * expUnit : 0, customToken })
   });
   const data = await res.json();
   const out = document.getElementById('out'); out.style.display = 'block';
   if (!data.ok) { out.innerHTML = '<span style="color:#ff5f5f">LỖI: ' + (data.error || 'unknown') + '</span>'; return; }
   const t = encodeURIComponent(data.token);
   out.innerHTML =
-    '<div>TOKEN: <code>' + data.token + '</code></div>' +
+    '<div>TOKEN: <code>' + data.token + '</code> · SCOPE: <code>' + scope + '</code></div>' +
     '<div>UI VINHVIEN: <code>' + origin + '/ui/vinhvien?token=' + t + '</code></div>' +
     '<div>UI MD5: <code>' + origin + '/ui/md5?token=' + t + '</code></div>' +
     '<div>UI HŨ: <code>' + origin + '/ui/hu?token=' + t + '</code></div>' +
@@ -822,19 +895,21 @@ async function createToken(){
   loadTokens();
 }
 async function loadTokens(){
-  const pass = document.getElementById('pass').value.trim();
-  const res = await fetch('/token/zeuss/lc79/list', { headers: { 'x-admin-password': pass } });
+  const res = await fetch('/token/zeuss/lc79/list', { headers: { 'x-admin-password': ADMIN_PASS } });
   const data = await res.json();
+  if (data.ok) renderTokens(data.tokens || {});
+}
+function renderTokens(tokens){
   const wrap = document.getElementById('listWrap');
-  if (!data.ok) { wrap.innerHTML = '<p class="sub" style="color:#ff5f5f">LỖI: ' + (data.error || 'unknown') + '</p>'; return; }
-  const entries = Object.entries(data.tokens || {});
+  const entries = Object.entries(tokens);
   if (!entries.length) { wrap.innerHTML = '<p class="sub">Chưa có token.</p>'; return; }
-  let h = '<table><tr><th>TOKEN</th><th>SCOPE</th><th>LƯỢT</th><th>TRẠNG THÁI</th><th></th></tr>';
+  let h = '<table><tr><th>TOKEN</th><th>SCOPE</th><th>LƯỢT</th><th>DEV</th><th>TRẠNG THÁI</th><th></th></tr>';
   const now = Date.now();
   for (const [k, r] of entries) {
     const bad = r.revoked || (r.expiresAt && now > r.expiresAt) || (r.limit > 0 && r.used >= r.limit);
     const st = r.revoked ? 'REVOKED' : (r.expiresAt && now > r.expiresAt) ? 'EXPIRED' : (r.limit > 0 && r.used >= r.limit) ? 'LIMIT' : 'ACTIVE';
-    h += '<tr><td><code>' + k + '</code></td><td>' + (r.scope||'all') + '</td><td>' + (r.used||0) + '/' + (r.limit||'∞') + '</td>' +
+    const devTxt = r.maxDevices ? ((r.devices||[]).length + '/' + r.maxDevices) : '∞';
+    h += '<tr><td><code>' + k + '</code></td><td>' + (r.scope||'full_api') + '</td><td>' + (r.used||0) + '/' + (r.limit||'∞') + '</td><td>' + devTxt + '</td>' +
          '<td><span class="badge ' + (bad?'exp':'ok') + '">' + st + '</span></td>' +
          '<td><button class="copy" onclick="navigator.clipboard.writeText(\\'' + k + '\\')">COPY</button>' +
          '<button class="danger" onclick="delToken(\\'' + k + '\\')">XÓA</button></td></tr>';
@@ -842,8 +917,7 @@ async function loadTokens(){
   wrap.innerHTML = h + '</table>';
 }
 async function delToken(token){
-  const pass = document.getElementById('pass').value.trim();
-  await fetch('/token/zeuss/lc79/delete?token=' + encodeURIComponent(token), { method: 'DELETE', headers: { 'x-admin-password': pass } });
+  await fetch('/token/zeuss/lc79/delete?token=' + encodeURIComponent(token), { method: 'DELETE', headers: { 'x-admin-password': ADMIN_PASS } });
   loadTokens();
 }
 (function initSnow(){
@@ -900,7 +974,7 @@ async function handlePredict(tbl, env, ctx, force) {
     success: true,
     table: tbl.id,
     table_name: tbl.name,
-    algo: 'ensemble-v5-16strat',
+    algo: 'ensemble-v6-16strat',
     offline_mode: mem.offlineMode,
     latency_ms: mem.lastLatencyMs,
     regime,
@@ -951,9 +1025,14 @@ export default {
         let body = {}; try { body = await request.json(); } catch (_) {}
         const newToken = (body.customToken || '').trim() || genToken('ZEUSS_');
         const now = Date.now();
+        const validScopes = ['full_api','predict_hu','predict_md5','ui_md5','ui_hu','ui_vinhvien','full_predict','full_ui'];
+        const scope = validScopes.includes(body.scope) ? body.scope : 'full_api';
+        const maxDevices = Math.max(0, Number(body.maxDevices || 0));
         const rec = {
           note: String(body.note || '').slice(0, 80),
-          scope: body.scope === 'vinhvien' ? 'vinhvien' : 'all',
+          scope,
+          maxDevices,
+          devices: [],
           limit: Math.max(0, Number(body.limit || 0)),
           used: 0, createdAt: now,
           expiresAt: Number(body.ttlMs || 0) > 0 ? now + Number(body.ttlMs) : 0,
@@ -976,7 +1055,7 @@ export default {
     }
 
     // TẤT CẢ ROUTE KHÁC ĐỀU CẦN TOKEN
-    const auth = await verifyToken(token, env, ctx, pathname);
+    const auth = await verifyToken(token, env, ctx, pathname, request, url);
     if (!auth.ok) return json({ success: false, ok: false, error: auth.error }, auth.status);
 
     if (pathname === '/') {
@@ -1012,7 +1091,7 @@ export default {
 
     if (pathname === '/health') {
       return json({
-        status: 'ok', algo: 'ensemble-v5-16strat',
+        status: 'ok', algo: 'ensemble-v6-16strat',
         md5: { history: memByTable.md5.history.length, offline_mode: memByTable.md5.offlineMode, latency_ms: memByTable.md5.lastLatencyMs, err: memByTable.md5.lastErr },
         hu:  { history: memByTable.hu.history.length,  offline_mode: memByTable.hu.offlineMode,  latency_ms: memByTable.hu.lastLatencyMs,  err: memByTable.hu.lastErr },
       });
