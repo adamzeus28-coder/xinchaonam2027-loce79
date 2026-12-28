@@ -6,8 +6,8 @@ compatibility_date = "2024-12-01"
 # wrangler kv:namespace create "TX_KV"
 # Rồi paste id bên dưới
 [[kv_namespaces]]
-binding = "TX_KV"
-id = "PASTE_KV_ID_HERE"
+binding = "KEYS_KV"
+id = "690b660254fc4297b0a1278a61124207"
 
 # Secret (không commit file này)
 [vars]
