@@ -49,8 +49,31 @@ function round4(n) { return Math.round(n * 10000) / 10000; }
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
 /* ============ TOKEN STORE (giữ nguyên) ============ */
-async function hydrateTokens(env) { if (tokenState.hydrated) return; const kv = getKv(env); if (kv) { try { const saved = await kv.get(KV_TOKENS_KEY, { type: 'json' }); if (saved && typeof saved === 'object') tokenState.tokens = saved; } catch (_) {} } tokenState.hydrated = true; }
-async function flushTokens(env, force = false) { const kv = getKv(env); if (!kv || (!force && !tokenState.dirty)) return; try { await kv.put(KV_TOKENS_KEY, JSON.stringify(tokenState.tokens)); tokenState.dirty = false; tokenState.lastFlushAt = Date.now(); } catch (_) {} }
+async function hydrateTokens(env, force = false) {
+  const kv = getKv(env);
+  if (kv) {
+    try {
+      const saved = await kv.get(KV_TOKENS_KEY, { type: 'json' });
+      if (saved && typeof saved === 'object') {
+        tokenState.tokens = Object.assign({}, saved, tokenState.dirty ? tokenState.tokens : {});
+      }
+    } catch (_) {}
+  }
+  tokenState.hydrated = true;
+}
+async function flushTokens(env, force = false) {
+  const kv = getKv(env);
+  if (!kv || (!force && !tokenState.dirty)) return false;
+  try {
+    await kv.put(KV_TOKENS_KEY, JSON.stringify(tokenState.tokens));
+    tokenState.dirty = false;
+    tokenState.lastFlushAt = Date.now();
+    return true;
+  } catch (e) {
+    console.error('flushTokens error:', e);
+    return false;
+  }
+}
 function genToken(prefix = 'ZEUSS_') { const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'; const buf = new Uint8Array(20); crypto.getRandomValues(buf); let out = prefix; for (let i = 0; i < buf.length; i++) out += chars[buf[i] % chars.length]; return out; }
 function parsePathAndToken(url, request) {
   let pathname = url.pathname.replace(/\/+$/, '') || '/'; let token = '';
@@ -83,7 +106,9 @@ async function verifyToken(token, env, ctx, pathname = '', request = null, url =
   const kv = getKv(env);
   if (kv) { try { const saved = await kv.get(KV_TOKENS_KEY, { type: 'json' }); if (saved && typeof saved === 'object') { tokenState.tokens = saved; tokenState.hydrated = true; } } catch (_) {} }
   else await hydrateTokens(env);
-  const rec = tokenState.tokens[token]; const now = Date.now();
+  const cleanToken = String(token || '').trim();
+  const rec = tokenState.tokens[cleanToken] || tokenState.tokens[decodeURIComponent(cleanToken)] || null;
+  const now = Date.now();
   if (!rec) return { ok: false, status: 403, error: 'Token không hợp lệ!' };
   if (rec.revoked) return { ok: false, status: 403, error: 'Token đã bị thu hồi!' };
   if (rec.expiresAt && now > rec.expiresAt) return { ok: false, status: 403, error: 'Token đã hết hạn!' };
@@ -1379,8 +1404,9 @@ async function createToken(){
   const data = await res.json();
   const out = document.getElementById('out'); out.style.display = 'block';
   if (!data.ok) { out.innerHTML = '<span style="color:#ff5f5f">LỖI: ' + (data.error || 'unknown') + '</span>'; return; }
+  if (!data.kv_bound) { out.innerHTML = '<div style="color:#fbbf24;margin-bottom:6px">⚠️ CẢNH BÁO: Chưa bind KV (TX_KV / KEYS_KV / ZEUSS_KV)! Token sẽ mất khi Worker đổi instance.</div>'; } else { out.innerHTML = ''; }
   const t = encodeURIComponent(data.token);
-  out.innerHTML = '<div>TOKEN: <code>' + data.token + '</code> · SCOPE: <code>' + scope + '</code></div>' +
+  out.innerHTML += '<div>TOKEN: <code>' + data.token + '</code> · SCOPE: <code>' + scope + '</code></div>' +
     '<div>UI VINHVIEN: <code>' + origin + '/ui/vinhvien?token=' + t + '</code></div>' +
     '<div>UI MD5: <code>' + origin + '/ui/md5?token=' + t + '</code></div>' +
     '<div>UI HŨ: <code>' + origin + '/ui/hu?token=' + t + '</code></div>' +
@@ -1516,7 +1542,7 @@ export default {
       }
       if (pathname === '/token/zeuss/lc79/create' && request.method === 'POST') {
         let body = {}; try { body = await request.json(); } catch (_) {}
-        const newToken = (body.customToken || '').trim() || genToken('ZEUSS_');
+        const newToken = String(body.customToken || '').trim() || genToken('ZEUSS_');
         const now = Date.now();
         const validScopes = ['full_api','predict_hu','predict_md5','ui_md5','ui_hu','ui_vinhvien','full_predict','full_ui'];
         const scope = validScopes.includes(body.scope) ? body.scope : 'full_api';
@@ -1528,8 +1554,8 @@ export default {
           lastUsedAt: 0, revoked: false,
         };
         tokenState.tokens[newToken] = rec; tokenState.dirty = true;
-        await flushTokens(env, true);
-        return json({ ok: true, token: newToken, record: rec });
+        const kvSaved = await flushTokens(env, true);
+        return json({ ok: true, token: newToken, kv_bound: !!getKv(env), kv_saved: kvSaved, record: rec });
       }
       if (pathname === '/token/zeuss/lc79/delete' && request.method === 'DELETE') {
         const t = (url.searchParams.get('token') || '').trim();
