@@ -1,7 +1,7 @@
 /**
- * ZEUSS TAIXIU ENSEMBLE v9 · Cloudflare Worker
- * MD5: 18 strategies (16 gốc + 2 đặc thù MD5)
- * HŨ : 16 strategies gốc
+ * ZEUSS TAIXIU ENSEMBLE v10 · Cloudflare Worker (ORACLE-ULTRA + HŨ + Token Auth)
+ * - MD5: ORACLE-ULTRA 8-tier (freq/mark1/mark2/streak/gap + dynamic ensemble + meta-controller)
+ * - HŨ : 16 strategies gốc (weighted ensemble)
  * Owner: @cskhzeuss9
  *
  * Routes:
@@ -11,31 +11,27 @@
  *   /doisoat/md5, /doisoat/hu       (cần token)
  *   /health                          (cần token)
  *   /token/zeuss/lc79               (admin panel — không cần token)
- *
- * KV Binding: TX_KV (hoặc KEYS_KV / ZEUSS_KV)
  */
 
 const TABLES = {
   md5: {
-    id: 'md5',
-    name: 'TÀI XỈU MD5',
+    id: 'md5', name: 'TÀI XỈU MD5',
     base: 'https://wtxmd52.tele68.com/v1/txmd5/sessions',
     at: '925d326ab77116c2a46aa6dcce315fc5',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjZXNzIiwibmlja05hbWUiOiJraW1kYXllIiwiYWNjZXNzVG9rZW4iOiI5MjVkMzI2YWI3NzExNmMyYTQ2YWE2ZGNjZTMxNWZjNSIsImlzTG9naW4iOnRydWUsIm1vbmV5IjowLCJpZCI6Ijg3NzQ1MTAiLCJ1c2VybmFtZSI6ImtpbW5ldHZjIiwiaWF0IjoxNzk4NDMyMzEwLCJleHAiOjE3OTg0NjExMTB9.xnhDFJUdCqDmzIHJZLjmghFylZA-EDtv9tZXaI05vhQ',
-    historyKey: 'tx:md5_history_v9',
-    doiSoatKey: 'tx:md5_doisoat_v9',
-    pendingKey: 'tx:md5_pending_v9',
+    historyKey: 'tx:md5_history_v10',
+    doiSoatKey: 'tx:md5_doisoat_v10',
+    pendingKey: 'tx:md5_pending_v10',
     gameUrl: 'https://play.lc79.cool',
   },
   hu: {
-    id: 'hu',
-    name: 'TÀI XỈU HŨ',
+    id: 'hu', name: 'TÀI XỈU HŨ',
     base: 'https://wtx.tele68.com/v1/tx/sessions',
     at: '6487000255125a53a4053a09e0e6060a',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjY2VzcyIsIm5pY2tOYW1lIjoia2ltZGF5ZSIsImFjY2Vzc1Rva2VuIjoiNjQ4NzAwMDI1NTEyNWE1M2E0MDUzYTA5ZTBlNjA2MGEiLCJpc0xvZ2luIjp0cnVlLCJtb25leSI6MCwiaWQiOiI4Nzc0NTEwIiwidXNlcm5hbWUiOiJraW1uZXR2YyIsImlhdCI6MTc5ODQ1Nzk2OSwiZXhwIjoxNzk4NDg2NzY5fQ.k3TBE73vW96M9MgXtvSmiM3-txFtDCQeNb0GKn4c7YQ',
-    historyKey: 'tx:hu_history_v9',
-    doiSoatKey: 'tx:hu_doisoat_v9',
-    pendingKey: 'tx:hu_pending_v9',
+    historyKey: 'tx:hu_history_v10',
+    doiSoatKey: 'tx:hu_doisoat_v10',
+    pendingKey: 'tx:hu_pending_v10',
     gameUrl: 'https://play.lc79.cool',
   },
 };
@@ -49,7 +45,6 @@ const memByTable = {
   md5: { history: [], doiSoat: [], pending: null, loaded: false, cache: { t: 0, data: null }, lastErr: null, offlineMode: false, lastLatencyMs: 0 },
   hu:  { history: [], doiSoat: [], pending: null, loaded: false, cache: { t: 0, data: null }, lastErr: null, offlineMode: false, lastLatencyMs: 0 },
 };
-
 const tokenState = { tokens: {}, hydrated: false, dirty: false, lastFlushAt: 0 };
 
 /* ============ HELPERS ============ */
@@ -68,10 +63,7 @@ function json(obj, status = 200) {
   });
 }
 function html(body, status = 200) {
-  return new Response(body, {
-    status,
-    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...cors() },
-  });
+  return new Response(body, { status, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...cors() } });
 }
 function getKv(env) { return (env && (env.TX_KV || env.KEYS_KV || env.ZEUSS_KV)) || null; }
 function getAdminPass(env) { return (env && (env.ADMIN_PASSWORD || env.ADMIN_KEY)) || 'memayngonlam@123'; }
@@ -84,7 +76,7 @@ function objRound(obj, digits) {
 }
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
-/* ============ TOKEN STORE ============ */
+/* ============ TOKEN STORE (giữ nguyên) ============ */
 async function hydrateTokens(env) {
   if (tokenState.hydrated) return;
   const kv = getKv(env);
@@ -101,14 +93,12 @@ async function flushTokens(env, force = false) {
   if (!kv || (!force && !tokenState.dirty)) return;
   try {
     await kv.put(KV_TOKENS_KEY, JSON.stringify(tokenState.tokens));
-    tokenState.dirty = false;
-    tokenState.lastFlushAt = Date.now();
+    tokenState.dirty = false; tokenState.lastFlushAt = Date.now();
   } catch (_) {}
 }
 function genToken(prefix = 'ZEUSS_') {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
-  const buf = new Uint8Array(20);
-  crypto.getRandomValues(buf);
+  const buf = new Uint8Array(20); crypto.getRandomValues(buf);
   let out = prefix;
   for (let i = 0; i < buf.length; i++) out += chars[buf[i] % chars.length];
   return out;
@@ -117,16 +107,9 @@ function parsePathAndToken(url, request) {
   let pathname = url.pathname.replace(/\/+$/, '') || '/';
   let token = '';
   const m = pathname.match(/^(.*)\/token=([^/]+)$/i);
-  if (m) {
-    pathname = m[1] || '/';
-    token = decodeURIComponent(m[2]).trim();
-  } else {
-    token = (
-      url.searchParams.get('token') ||
-      request.headers.get('x-api-token') ||
-      request.headers.get('authorization')?.replace(/^Bearer\s+/i, '') ||
-      ''
-    ).trim();
+  if (m) { pathname = m[1] || '/'; token = decodeURIComponent(m[2]).trim(); }
+  else {
+    token = (url.searchParams.get('token') || request.headers.get('x-api-token') || request.headers.get('authorization')?.replace(/^Bearer\s+/i, '') || '').trim();
   }
   return { pathname, token };
 }
@@ -142,13 +125,6 @@ function isScopeAllowed(scope, pathname) {
   if (sc === 'full_ui') return pathname === '/ui/md5' || pathname === '/ui/hu' || pathname === '/ui/vinhvien' || pathname === '/predict/md5' || pathname === '/predict/hu';
   return false;
 }
-function getDeviceId(request, url) {
-  const explicit = (request.headers.get('x-device-id') || url.searchParams.get('device_id') || '').trim();
-  if (explicit) return explicit.slice(0, 80);
-  const ua = (request.headers.get('user-agent') || 'unknown').slice(0, 120);
-  const ip = (request.headers.get('cf-connecting-ip') || '').slice(0, 45);
-  return ip ? (ip + '|' + ua) : ua;
-}
 async function hashDeviceId(raw) {
   const data = new TextEncoder().encode(raw);
   const digest = await crypto.subtle.digest('SHA-256', data);
@@ -159,48 +135,34 @@ async function getDeviceFingerprint(request, url) {
   if (explicit) return 'dev:' + explicit.slice(0, 80);
   const ip = (request.headers.get('cf-connecting-ip') || '').trim();
   const ua = (request.headers.get('user-agent') || '').trim();
-  const raw = (ip || 'noip') + '|' + (ua || 'noua');
-  return 'fp:' + await hashDeviceId(raw);
+  return 'fp:' + await hashDeviceId((ip || 'noip') + '|' + (ua || 'noua'));
 }
 async function verifyToken(token, env, ctx, pathname = '', request = null, url = null) {
-  if (!token) {
-    return { ok: false, status: 401, error: 'Thiếu token! Vui lòng truy cập kèm ?token=YOUR_TOKEN' };
-  }
+  if (!token) return { ok: false, status: 401, error: 'Thiếu token! Vui lòng truy cập kèm ?token=YOUR_TOKEN' };
   const kv = getKv(env);
   if (kv) {
     try {
       const saved = await kv.get(KV_TOKENS_KEY, { type: 'json' });
       if (saved && typeof saved === 'object') { tokenState.tokens = saved; tokenState.hydrated = true; }
     } catch (_) {}
-  } else {
-    await hydrateTokens(env);
-  }
+  } else await hydrateTokens(env);
   const rec = tokenState.tokens[token];
   const now = Date.now();
   if (!rec) return { ok: false, status: 403, error: 'Token không hợp lệ!' };
   if (rec.revoked) return { ok: false, status: 403, error: 'Token đã bị thu hồi!' };
   if (rec.expiresAt && now > rec.expiresAt) return { ok: false, status: 403, error: 'Token đã hết hạn!' };
-  if (!isScopeAllowed(rec.scope, pathname)) {
-    return { ok: false, status: 403, error: 'Token không có quyền truy cập ' + pathname + ' (scope: ' + (rec.scope || 'full_api') + ')!' };
-  }
+  if (!isScopeAllowed(rec.scope, pathname)) return { ok: false, status: 403, error: 'Token không có quyền truy cập ' + pathname + ' (scope: ' + (rec.scope || 'full_api') + ')!' };
   const maxDevices = Number(rec.maxDevices || 0);
   if (maxDevices > 0 && request && url) {
     if (!Array.isArray(rec.devices)) rec.devices = [];
     const devFp = await getDeviceFingerprint(request, url);
     if (!rec.devices.includes(devFp)) {
-      if (rec.devices.length >= maxDevices) {
-        return { ok: false, status: 403, error: 'Token đã đạt giới hạn thiết bị (' + rec.devices.length + '/' + maxDevices + ')!' };
-      }
-      rec.devices.push(devFp);
-      rec.lastUsedAt = now;
-      tokenState.dirty = true;
-      await flushTokens(env, true);
+      if (rec.devices.length >= maxDevices) return { ok: false, status: 403, error: 'Token đã đạt giới hạn thiết bị (' + rec.devices.length + '/' + maxDevices + ')!' };
+      rec.devices.push(devFp); rec.lastUsedAt = now; tokenState.dirty = true; await flushTokens(env, true);
     }
   }
-  const isUiRoute = pathname.startsWith('/ui/');
-  if (!isUiRoute) rec.used = (rec.used || 0) + 1;
-  rec.lastUsedAt = now;
-  tokenState.dirty = true;
+  if (!pathname.startsWith('/ui/')) rec.used = (rec.used || 0) + 1;
+  rec.lastUsedAt = now; tokenState.dirty = true;
   if (now - tokenState.lastFlushAt > 5000) {
     const p = flushTokens(env, true);
     if (ctx?.waitUntil) ctx.waitUntil(p);
@@ -208,7 +170,337 @@ async function verifyToken(token, env, ctx, pathname = '', request = null, url =
   return { ok: true, rec };
 }
 
-/* ============ BASE STRATEGIES (16 GỐC) ============ */
+/* =====================================================================
+   ORACLE-ULTRA — THUẬT TOÁN MD5 (8 TẦNG)
+   ===================================================================== */
+class OracleUltra {
+  constructor() {
+    // Tầng 1
+    this.seq = [];
+    this.trans1 = { T: { T: 0, X: 0 }, X: { T: 0, X: 0 } };
+    this.trans2 = new Map();
+    // Tầng 4
+    this.models = ['freq', 'mark1', 'mark2', 'streak', 'gap'];
+    this.emaErr = { freq: 0.5, mark1: 0.5, mark2: 0.5, streak: 0.5, gap: 0.5 };
+    this.emaAlpha = 0.2;
+    // Tầng 6
+    this.regimeScore = 0;
+    this.lossStreak = 0;
+    this.pending = null;
+    // Tầng 8
+    this.winWindow = [];
+    this.windowSize = 200;
+    this.mode = 'WARMUP';
+    this.lastDeepAnalyze = null;
+  }
+
+  /* ---- Tầng 0: nạp ---- */
+  ingest(records) {
+    this.seq = records.map(r => r.tx === TAI ? 'T' : 'X');
+  }
+
+  /* ---- Tầng 1: đo lường ---- */
+  measure() {
+    const n = this.seq.length;
+    if (n < 2) return null;
+
+    const countT = this.seq.filter(c => c === 'T').length;
+    const freqT = countT / n;
+    const pT = freqT, pX = 1 - freqT;
+    let H = 0;
+    if (pT > 0 && pT < 1) H = -(pT * Math.log2(pT) + pX * Math.log2(pX));
+
+    const last = this.seq[n - 1];
+    let curStreak = 1;
+    for (let i = n - 2; i >= 0 && this.seq[i] === last; i--) curStreak++;
+
+    let maxStreak = 0, cur = 1;
+    for (let i = 1; i < n; i++) {
+      if (this.seq[i] === this.seq[i - 1]) cur++;
+      else { if (cur > maxStreak) maxStreak = cur; cur = 1; }
+    }
+    if (cur > maxStreak) maxStreak = cur;
+
+    // Run distribution per side
+    const runDistBySide = { T: {}, X: {} };
+    let i = 0;
+    while (i < n) {
+      const s = this.seq[i];
+      let j = i;
+      while (j < n && this.seq[j] === s) j++;
+      const len = j - i;
+      runDistBySide[s][len] = (runDistBySide[s][len] || 0) + 1;
+      i = j;
+    }
+
+    // Gap distribution per side
+    const gapDistBySide = { T: {}, X: {} };
+    let lastPos = { T: -1, X: -1 };
+    for (let k = 0; k < n; k++) {
+      const s = this.seq[k];
+      if (lastPos[s] >= 0) {
+        const gap = k - lastPos[s];
+        gapDistBySide[s][gap] = (gapDistBySide[s][gap] || 0) + 1;
+      }
+      lastPos[s] = k;
+    }
+
+    // Gap current
+    const gapCurrent = { T: n, X: n };
+    for (let k = n - 1; k >= 0; k--) {
+      if (this.seq[k] === 'T' && gapCurrent.T === n) gapCurrent.T = n - 1 - k;
+      if (this.seq[k] === 'X' && gapCurrent.X === n) gapCurrent.X = n - 1 - k;
+      if (gapCurrent.T !== n && gapCurrent.X !== n) break;
+    }
+
+    // P1 transitions
+    this.trans1 = { T: { T: 0, X: 0 }, X: { T: 0, X: 0 } };
+    for (let k = 1; k < n; k++) this.trans1[this.seq[k - 1]][this.seq[k]]++;
+    const P1 = (a, b) => {
+      const total = this.trans1[a].T + this.trans1[a].X;
+      return (this.trans1[a][b] + 1) / (total + 2);
+    };
+
+    // P2 transitions
+    this.trans2 = new Map();
+    for (let k = 2; k < n; k++) {
+      const key = this.seq[k - 2] + this.seq[k - 1];
+      if (!this.trans2.has(key)) this.trans2.set(key, { T: 0, X: 0 });
+      this.trans2.get(key)[this.seq[k]]++;
+    }
+    const P2 = (ab, c) => {
+      const counts = this.trans2.get(ab) || { T: 0, X: 0 };
+      const total = counts.T + counts.X;
+      return (counts[c] + 1) / (total + 2);
+    };
+
+    return { n, freqT, H, curStreak, maxStreak, last, gapCurrent, P1, P2, runDistBySide, gapDistBySide };
+  }
+
+  _normalCDF(x) {
+    const sign = x < 0 ? -1 : 1;
+    const ax = Math.abs(x);
+    const t = 1 / (1 + 0.3275911 * ax);
+    const y = 1 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t) * Math.exp(-ax * ax);
+    return 0.5 * (1 + sign * y);
+  }
+
+  /* ---- Tầng 2: phát hiện thiên lệch ---- */
+  detectBias(m) {
+    const { n, freqT } = m;
+    const se = Math.sqrt(0.25 / n);
+    const z = (freqT - 0.5) / se;
+
+    const pT_T = m.P1('T', 'T');
+    const pT_X = m.P1('X', 'T');
+    const totalTT = this.trans1.T.T + this.trans1.T.X;
+    const totalXT = this.trans1.X.T + this.trans1.X.X;
+    const pooled = (totalTT + totalXT) > 0 ? (this.trans1.T.T + this.trans1.X.T) / (totalTT + totalXT) : 0.5;
+    const sePool = (totalTT > 0 && totalXT > 0) ? Math.sqrt(pooled * (1 - pooled) * (1 / totalTT + 1 / totalXT)) : 0.1;
+    const zMarkov = sePool > 0 ? (pT_T - pT_X) / sePool : 0;
+    const pMarkov = 2 * (1 - this._normalCDF(Math.abs(zMarkov)));
+    const pFreq = 2 * (1 - this._normalCDF(Math.abs(z)));
+    const structured = (Math.abs(z) >= 1.96) || (pMarkov < 0.05);
+    return { z: round4(z), pFreq: round4(pFreq), zMarkov: round4(zMarkov), pMarkov: round4(pMarkov), structured };
+  }
+
+  /* ---- Tầng 3: 5 mô hình ---- */
+  predictModels(m) {
+    const { n, freqT, curStreak, last, runDistBySide, gapDistBySide, gapCurrent, P1, P2 } = m;
+
+    // 1. freq
+    const p_freq = freqT;
+
+    // 2. mark1
+    const p_mark1 = P1(last, 'T');
+
+    // 3. mark2
+    const last2 = n >= 2 ? this.seq[n - 2] + this.seq[n - 1] : null;
+    const p_mark2 = last2 ? P2(last2, 'T') : 0.5;
+
+    // 4. streak
+    const dist = runDistBySide[last];
+    let atLeastL = 0, atLeastLPlus1 = 0;
+    for (const [lenStr, cnt] of Object.entries(dist)) {
+      const len = Number(lenStr);
+      if (len >= curStreak) atLeastL += cnt;
+      if (len >= curStreak + 1) atLeastLPlus1 += cnt;
+    }
+    const pRunContinue = atLeastL > 0 ? atLeastLPlus1 / atLeastL : 0.5;
+    const p_streak = last === 'T' ? (1 - pRunContinue) : pRunContinue;
+
+    // 5. gap
+    const other = last === 'T' ? 'X' : 'T';
+    const otherGapDist = gapDistBySide[other];
+    const totalGaps = Object.values(otherGapDist).reduce((a, b) => a + b, 0);
+    const curOtherGap = gapCurrent[other];
+    let atLeastGap = 0;
+    for (const [gapStr, cnt] of Object.entries(otherGapDist)) {
+      if (Number(gapStr) >= curOtherGap) atLeastGap += cnt;
+    }
+    const pGapAtLeast = totalGaps > 0 ? atLeastGap / totalGaps : 0.5;
+    const p_gap = other === 'T' ? (1 - pGapAtLeast) : pGapAtLeast;
+
+    return {
+      freq: { pTai: p_freq, pXiu: 1 - p_freq },
+      mark1: { pTai: p_mark1, pXiu: 1 - p_mark1 },
+      mark2: { pTai: p_mark2, pXiu: 1 - p_mark2 },
+      streak: { pTai: p_streak, pXiu: 1 - p_streak },
+      gap: { pTai: p_gap, pXiu: 1 - p_gap },
+    };
+  }
+
+  /* ---- Tầng 4: dynamic ensemble ---- */
+  ensemble(models) {
+    const weights = {};
+    let sum = 0;
+    for (const name of this.models) {
+      const w = 1 / (this.emaErr[name] + 0.05);
+      weights[name] = w; sum += w;
+    }
+    for (const name of this.models) weights[name] /= sum;
+    let pT = 0;
+    for (const name of this.models) pT += weights[name] * models[name].pTai;
+    return { pT, weights };
+  }
+
+  /* ---- Tầng 5: verdict ---- */
+  verdict(pT, models) {
+    const pX = 1 - pT;
+    const pick = pT >= pX ? 'T' : 'X';
+    const pTaiVals = this.models.map(m => models[m].pTai);
+    const agree = 1 - (Math.max(...pTaiVals) - Math.min(...pTaiVals));
+    const conf = Math.abs(pT - 0.5) * 2 * (0.5 + 0.5 * agree);
+    let level, levelIcon;
+    if (conf < 0.10) { level = 'KHONG_CHAC'; levelIcon = '🔴'; }
+    else if (conf < 0.25) { level = 'YEU'; levelIcon = '🟠'; }
+    else if (conf < 0.50) { level = 'TRUNG_BINH'; levelIcon = '🟡'; }
+    else { level = 'MANH'; levelIcon = '🟢'; }
+    return { pick, conf: round4(conf), agree: round4(agree), level, levelIcon };
+  }
+
+  /* ---- Tầng 6: self-correct sau mỗi phiên ---- */
+  learnActual(actualTx) {
+    if (!this.pending) return null;
+    const pred = this.pending;
+    const win = pred.pick === actualTx;
+
+    for (const name of this.models) {
+      const modelPred = pred.models && pred.models[name] ? pred.models[name].pTai : 0.5;
+      const actualVal = actualTx === 'T' ? 1 : 0;
+      const err = Math.abs(modelPred - actualVal);
+      this.emaErr[name] = this.emaAlpha * err + (1 - this.emaAlpha) * this.emaErr[name];
+    }
+
+    this.winWindow.push(win ? 1 : 0);
+    if (this.winWindow.length > this.windowSize) this.winWindow.shift();
+
+    if (win) {
+      this.lossStreak = 0;
+      this.regimeScore = Math.max(0, this.regimeScore - 0.02);
+    } else {
+      this.lossStreak++;
+      if (this.lossStreak >= 3) this.regimeScore += 0.2;
+    }
+
+    if (this.regimeScore > 0.5) {
+      this.emaErr.mark1 = Math.min(1, this.emaErr.mark1 + 0.05);
+      this.emaErr.mark2 = Math.min(1, this.emaErr.mark2 + 0.05);
+    }
+
+    let deepAnalyze = null;
+    if (!win) deepAnalyze = this.deepAnalyze(actualTx, pred);
+    this.pending = null;
+    return { win, lossStreak: this.lossStreak, regimeScore: round4(this.regimeScore), deepAnalyze };
+  }
+
+  /* ---- Tầng 7: deep analyze khi thua ---- */
+  deepAnalyze(actualTx, pred) {
+    const m = this.measure();
+    const bias = this.detectBias(m);
+    const wrWindow = this.winWindow.length >= 10 ? this.winWindow.reduce((a, b) => a + b, 0) / this.winWindow.length : 0;
+    const report = {
+      loss: true, n: m.n, H: round4(m.H), freq_T: round4(m.freqT),
+      bias, current_streak: m.curStreak,
+      model_recent_err: objRound(this.emaErr, 4),
+      regime_score: round4(this.regimeScore),
+      winrate_window: round4(wrWindow),
+    };
+    let action;
+    if (!bias.structured && m.H > 0.95) action = 'DỮ LIỆU NGẪU NHIÊN — ưu tiên abstain';
+    else if (this.regimeScore > 0.5) action = 'NGHI REGIME SHIFT — reset Markov';
+    else if (this.lossStreak >= 3) action = 'THUA LIÊN TIẾP — chế độ THẬN TRỌNG';
+    else action = 'Tiếp tục bình thường';
+    return { report, action };
+  }
+
+  /* ---- Tầng 8: meta-controller ---- */
+  metaController(m, verdict) {
+    const n = m.n;
+    const wr = this.winWindow.length >= 10 ? this.winWindow.reduce((a, b) => a + b, 0) / this.winWindow.length : 0;
+    let mode, stake, allowed;
+    if (n < 10) { mode = 'WARMUP'; stake = 1.0; allowed = true; }
+    else if (wr >= 0.65) { mode = 'NORMAL'; stake = 1.0; allowed = true; }
+    else if (wr >= 0.55) { mode = 'CAUTIOUS'; stake = 0.5; allowed = verdict.level === 'TRUNG_BINH' || verdict.level === 'MANH'; }
+    else {
+      mode = 'DEFENSIVE'; stake = 0.0;
+      const bias = this.detectBias(m);
+      allowed = verdict.level === 'MANH' && bias.structured;
+    }
+    this.mode = mode;
+    return { mode, stake, wr: round4(wr), allowed };
+  }
+
+  /* ---- Run toàn bộ 8 tầng ---- */
+  analyze(records) {
+    if (!records || records.length < 10) return { ok: false, error: 'cần tối thiểu 10 phiên', n: records ? records.length : 0 };
+    this.ingest(records);
+    const m = this.measure();
+    if (!m) return { ok: false, error: 'không đủ dữ liệu đo lường' };
+    const bias = this.detectBias(m);
+    const models = this.predictModels(m);
+    const { pT, weights } = this.ensemble(models);
+    const v = this.verdict(pT, models);
+    const meta = this.metaController(m, v);
+
+    this.pending = { pick: v.pick, pT, models, conf: v.conf, phien: null };
+
+    return {
+      ok: true, n: m.n,
+      measure: {
+        freq_T: round4(m.freqT), H: round4(m.H),
+        cur_streak: m.curStreak, max_streak: m.maxStreak,
+        gap_current: m.gapCurrent,
+        P1: {
+          TT: round4(m.P1('T', 'T')), TX: round4(m.P1('T', 'X')),
+          XT: round4(m.P1('X', 'T')), XX: round4(m.P1('X', 'X')),
+        },
+      },
+      bias,
+      models: objRound({
+        freq: models.freq.pTai, mark1: models.mark1.pTai,
+        mark2: models.mark2.pTai, streak: models.streak.pTai, gap: models.gap.pTai,
+      }, 4),
+      ensemble: { pT: round4(pT), pX: round4(1 - pT), weights: objRound(weights, 4), emaErr: objRound(this.emaErr, 4) },
+      verdict: v,
+      meta: { mode: meta.mode, stake: meta.stake, winrate_window: meta.wr, allowed: meta.allowed },
+      selfCorrect: { regimeScore: round4(this.regimeScore), lossStreak: this.lossStreak },
+      lastDeepAnalyze: this.lastDeepAnalyze,
+    };
+  }
+}
+
+/* Store ORACLE-ULTRA instances per table */
+const oracleStore = { md5: null };
+function getOracle(tableId) {
+  if (tableId !== 'md5') return null;
+  if (!oracleStore.md5) oracleStore.md5 = new OracleUltra();
+  return oracleStore.md5;
+}
+
+/* =====================================================================
+   HŨ — 16 STRATEGIES GỐC (giữ nguyên)
+   ===================================================================== */
 class Strategy {
   constructor(name) { this.name = name; }
   update(side, rec) {}
@@ -406,98 +698,7 @@ class MeanReversionStrategy extends Strategy {
     return { side: TAI, prob: 0.5, weight: 0.6 };
   }
 }
-
-/* ============ 2 STRATEGIES ĐẶC THÙ MD5 (MỚI) ============ */
-class Md5HashPattern extends Strategy {
-  /**
-   * MD5 hash sinh kết quả — dò pattern tail 3-4 ký tự + pattern ngược
-   */
-  constructor() { super('md5_hash_pattern'); this.seq = []; this.patterns = new Map(); }
-  update(side) {
-    this.seq.push(side === TAI ? 'T' : 'X');
-    if (this.seq.length > 200) this.seq.shift();
-    if (this.seq.length >= 5) {
-      for (const L of [3, 4]) {
-        if (this.seq.length < L + 1) continue;
-        const key = this.seq.slice(-L - 1, -1).join('');
-        const nxt = this.seq[this.seq.length - 1];
-        if (!this.patterns.has(key)) this.patterns.set(key, { T: 0, X: 0 });
-        const c = this.patterns.get(key);
-        if (nxt === 'T') c.T++; else c.X++;
-      }
-    }
-  }
-  predict() {
-    if (this.seq.length < 6) return { side: TAI, prob: 0.5, weight: 0.6 };
-    for (const L of [4, 3]) {
-      if (this.seq.length < L) continue;
-      const key = this.seq.slice(-L).join('');
-      const c = this.patterns.get(key);
-      if (c && (c.T + c.X) >= 3) {
-        const total = c.T + c.X;
-        const pTai = (c.T + 1) / (total + 2);
-        if (Math.abs(pTai - 0.5) >= 0.08) {
-          return pTai >= 0.5
-            ? { side: TAI, prob: pTai, weight: 1.35 }
-            : { side: XIU, prob: 1 - pTai, weight: 1.35 };
-        }
-      }
-    }
-    return { side: TAI, prob: 0.5, weight: 0.55 };
-  }
-}
-
-class Md5DiceTripleBias extends Strategy {
-  /**
-   * Bias theo 3 xúc xắc — MD5 seed thường lệch theo tổng/3 xúc xắc
-   */
-  constructor() { super('md5_dice_triple_bias'); this.triples = []; }
-  update(side, rec) {
-    if (rec && rec.d1 != null && rec.d2 != null && rec.d3 != null) {
-      this.triples.push([Number(rec.d1), Number(rec.d2), Number(rec.d3)]);
-      if (this.triples.length > 30) this.triples.shift();
-    }
-  }
-  predict() {
-    if (this.triples.length < 8) return { side: TAI, prob: 0.5, weight: 0.6 };
-    const recent = this.triples.slice(-10);
-    let evenScore = 0, highScore = 0;
-    for (const [a, b, c] of recent) {
-      const sum = a + b + c;
-      if (sum % 2 === 0) evenScore++; else evenScore--;
-      if (sum >= 12) highScore++; else if (sum <= 9) highScore--;
-    }
-    const evenRatio = evenScore / recent.length;
-    if (Math.abs(evenRatio) >= 0.25) {
-      const side = evenRatio > 0 ? TAI : XIU;
-      const prob = clamp(0.5 + Math.abs(evenRatio) * 0.35, 0.54, 0.72);
-      return { side, prob, weight: 1.2 };
-    }
-    if (Math.abs(highScore / recent.length) >= 0.35) {
-      const side = highScore > 0 ? TAI : XIU;
-      const prob = clamp(0.5 + Math.abs(highScore / recent.length) * 0.32, 0.54, 0.70);
-      return { side, prob, weight: 1.15 };
-    }
-    return { side: TAI, prob: 0.5, weight: 0.6 };
-  }
-}
-
-/* ============ BUILD STRATEGIES THEO BÀN ============ */
-function buildStrategiesForMd5() {
-  return [
-    new BayesianMarkov(1), new BayesianMarkov(2), new BayesianMarkov(3),
-    new StreakFollow(), new StreakBreak(), new EmaStrategy(0.28),
-    new PatternStrategy(4), new FrequencyStrategy(), new GapRhythmStrategy(),
-    new EntropyStrategy(), new DriftStrategy(20), new AntiStreakStrategy(),
-    new AltBridgeStrategy(), new PairBridgeStrategy(), new DiceSumMomentum(),
-    new MeanReversionStrategy(),
-    new Md5HashPattern(),
-    new Md5DiceTripleBias(),
-  ];
-}
-
 function buildStrategiesForHu() {
-  // HŨ giữ 16 chiến lược gốc (có thể bổ sung đặc thù sau)
   return [
     new BayesianMarkov(1), new BayesianMarkov(2), new BayesianMarkov(3),
     new StreakFollow(), new StreakBreak(), new EmaStrategy(0.28),
@@ -508,19 +709,8 @@ function buildStrategiesForHu() {
   ];
 }
 
-function buildStrategiesFor(tableId) {
-  if (tableId === 'md5') return buildStrategiesForMd5();
-  if (tableId === 'hu') return buildStrategiesForHu();
-  return buildStrategiesForMd5();
-}
-
-// Giữ tên cũ để tương thích
-function buildStrategies() {
-  return buildStrategiesForMd5();
-}
-
-/* ============ REGIME ============ */
-function computeRegime(records, tableId = 'md5') {
+/* ============ HŨ ENSEMBLE ============ */
+function computeRegimeHu(records) {
   const tail = records.slice(-30).map(r => r.tx);
   if (tail.length < 8) return { label: 'UNKNOWN', max_run: 0, change_rate: 0.5, volatility: 0, regime_change_flag: false };
   let changes = 0, run = 1, maxRun = 1;
@@ -530,31 +720,14 @@ function computeRegime(records, tableId = 'md5') {
   }
   const changeRate = tail.length > 1 ? changes / (tail.length - 1) : 0.5;
   let label;
-  if (tableId === 'hu') {
-    if (maxRun >= 6) label = 'HU_STORM';
-    else if (maxRun >= 4) label = 'HU_BURST';
-    else if (changeRate >= 0.70) label = 'HU_DAO_NHANH';
-    else label = 'HU_CAN_BANG';
-  } else {
-    if (maxRun >= 4) label = 'MD5_BET_LONG';
-    else if (changeRate >= 0.65) label = 'MD5_DAO_NHAY';
-    else label = 'MD5_CAN_BANG';
-  }
-  const volatility = round4(2 * Math.abs(changeRate - 0.5));
-  let regimeChange = false;
-  if (tail.length >= 16) {
-    const prev = tail.slice(0, -8);
-    let pChanges = 0;
-    for (let i = 1; i < prev.length; i++) if (prev[i] !== prev[i - 1]) pChanges++;
-    const pRate = prev.length > 1 ? pChanges / (prev.length - 1) : 0.5;
-    if (Math.abs(pRate - changeRate) >= 0.25) regimeChange = true;
-  }
-  return { label, max_run: maxRun, change_rate: round4(changeRate), volatility, regime_change_flag: regimeChange };
+  if (maxRun >= 6) label = 'HU_STORM';
+  else if (maxRun >= 4) label = 'HU_BURST';
+  else if (changeRate >= 0.70) label = 'HU_DAO_NHANH';
+  else label = 'HU_CAN_BANG';
+  return { label, max_run: maxRun, change_rate: round4(changeRate), volatility: round4(2 * Math.abs(changeRate - 0.5)), regime_change_flag: false };
 }
-
-/* ============ WALK-FORWARD + WEIGHTS ============ */
-function walkForward(records, tableId = 'md5', burn = 30, maxTest = 400) {
-  const strategies = buildStrategiesFor(tableId);
+function walkForwardHu(records, burn = 30, maxTest = 400) {
+  const strategies = buildStrategiesForHu();
   const accs = {};
   strategies.forEach(s => accs[s.name] = { correct: 0, total: 0, recentCorrect: 0, recentTotal: 0 });
   const recentBuf = {};
@@ -580,8 +753,7 @@ function walkForward(records, tableId = 'md5', burn = 30, maxTest = 400) {
   return { strategies, accs };
 }
 function computeAdaptiveWeights(accs, temp = 0.055) {
-  const rates = {};
-  const drifts = {};
+  const rates = {}; const drifts = {};
   for (const [name, v] of Object.entries(accs)) {
     const longRate = v.total ? v.correct / v.total : 0.5;
     const recentRate = v.recentTotal >= 10 ? v.recentCorrect / v.recentTotal : longRate;
@@ -596,54 +768,36 @@ function computeAdaptiveWeights(accs, temp = 0.055) {
   for (const [n, e] of Object.entries(exps)) weights[n] = e / z;
   return { weights, rates, drifts };
 }
-class WeightedEnsemble {
-  constructor(weights, strategies, tableId = 'md5') {
+class WeightedEnsembleHu {
+  constructor(weights, strategies) {
     this.weights = weights;
-    this.tableId = tableId;
-    this.strategies = strategies || buildStrategiesFor(tableId);
-    this.smap = {};
-    for (const s of this.strategies) this.smap[s.name] = s;
+    this.strategies = strategies || buildStrategiesForHu();
+    this.smap = {}; for (const s of this.strategies) this.smap[s.name] = s;
   }
   update(side, rec) { for (const s of this.strategies) s.update(side, rec); }
   predict(regime = null) {
     let totalWeight = 0, pTai = 0, taiVotes = 0, xiuVotes = 0;
-    let taiWeight = 0, xiuWeight = 0;
-    const details = [];
     for (const [name, w] of Object.entries(this.weights)) {
       const s = this.smap[name]; if (!s) continue;
       const p = s.predict();
+      if (p.side === TAI) taiVotes++; else xiuVotes++;
       const eff = w * (p.weight || 1);
-      const probTai = p.side === TAI ? p.prob : 1 - p.prob;
-      pTai += eff * probTai;
+      pTai += eff * (p.side === TAI ? p.prob : 1 - p.prob);
       totalWeight += eff;
-      if (p.side === TAI) { taiVotes++; taiWeight += eff; } else { xiuVotes++; xiuWeight += eff; }
-      details.push({ name, side: p.side, prob: round4(p.prob), weight: round4(w), eff: round4(eff) });
     }
-    if (!totalWeight) return { side: TAI, conf: 0.5, details, consensus: 0.5, taiVotes, xiuVotes, weighted_margin: 0 };
+    if (!totalWeight) return { side: TAI, conf: 0.5, consensus: 0.5, taiVotes, xiuVotes };
     const normalized = pTai / totalWeight;
     const side = normalized >= 0.5 ? TAI : XIU;
     const rawConf = normalized >= 0.5 ? normalized : 1 - normalized;
     const consensus = Math.max(taiVotes, xiuVotes) / Math.max(1, taiVotes + xiuVotes);
-    const weighted_margin = Math.abs(taiWeight - xiuWeight) / totalWeight;
-    let conf = 0.5 + (rawConf - 0.5) * 0.82;
-    conf += (consensus - 0.5) * 0.10;
-    conf += (weighted_margin - 0.5) * 0.08;
+    let conf = 0.5 + (rawConf - 0.5) * 0.88 + (consensus - 0.5) * 0.08;
     if (regime) {
-      if (regime.label && regime.label.includes('BET')) conf += 0.03;
-      else if (regime.label && regime.label.includes('DAO')) conf += 0.04;
-      else if (regime.label && regime.label.includes('CAN')) conf -= 0.03;
-      if (regime.volatility && regime.volatility > 0.4) conf -= 0.03;
-      if (regime.regime_change_flag) conf -= 0.02;
+      if (regime.label === 'HU_STORM') conf += 0.03;
+      else if (regime.label === 'HU_BURST') conf += 0.02;
+      if (regime.volatility > 0.4) conf -= 0.03;
     }
     conf = clamp(conf, 0.5, 0.91);
-    const prob_calibration_gap = round4(Math.abs(conf - rawConf));
-    return {
-      side, conf, details, consensus,
-      taiVotes, xiuVotes,
-      weighted_margin: round4(weighted_margin),
-      confidence_calibrated: round4(conf),
-      prob_calibration_gap,
-    };
+    return { side, conf: round4(conf), consensus: round4(consensus), taiVotes, xiuVotes };
   }
 }
 
@@ -746,24 +900,13 @@ function settlePending(tbl) {
   mem.pending.ket_qua_tx = actualTx; mem.pending.icon = record.icon; mem.pending.trang_thai = record.trang_thai;
 }
 
-/* ============ UI XÚC XẮC 3D ============ */
+/* ============ UI HTML (giữ nguyên) ============ */
 function diceFacesHtml() {
   const pips = '<div class="pip"></div>'.repeat(9);
-  return `
-    <div class="face front face-1">${pips}</div>
-    <div class="face right face-2">${pips}</div>
-    <div class="face back face-3">${pips}</div>
-    <div class="face left face-4">${pips}</div>
-    <div class="face top face-5">${pips}</div>
-    <div class="face bottom face-6">${pips}</div>
-  `;
+  return `<div class="face front face-1">${pips}</div><div class="face right face-2">${pips}</div><div class="face back face-3">${pips}</div><div class="face left face-4">${pips}</div><div class="face top face-5">${pips}</div><div class="face bottom face-6">${pips}</div>`;
 }
 function buildUIHtml(tbl, showTabs = false) {
-  const tabsHtml = showTabs ? `
-  <div class="nav-tabs">
-    <button type="button" id="tabMd5" onclick="switchTable('md5')" class="${tbl.id === 'md5' ? 'active' : ''}">⚔️ MD5</button>
-    <button type="button" id="tabHu" onclick="switchTable('hu')" class="${tbl.id === 'hu' ? 'active' : ''}">💎 HŨ</button>
-  </div>` : '';
+  const tabsHtml = showTabs ? `<div class="nav-tabs"><button type="button" id="tabMd5" onclick="switchTable('md5')" class="${tbl.id === 'md5' ? 'active' : ''}">⚔️ MD5</button><button type="button" id="tabHu" onclick="switchTable('hu')" class="${tbl.id === 'hu' ? 'active' : ''}">💎 HŨ</button></div>` : '';
   return `<!DOCTYPE html>
 <html lang="vi">
 <head>
@@ -920,7 +1063,7 @@ document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==
 </html>`;
 }
 
-/* ============ ADMIN PANEL ============ */
+/* ============ ADMIN PANEL (giữ nguyên) ============ */
 function adminHtml() {
   return `<!DOCTYPE html>
 <html lang="vi">
@@ -1102,7 +1245,7 @@ async function delToken(token){
 </html>`;
 }
 
-/* ============ PREDICT HANDLER ============ */
+/* ============ PREDICT HANDLER — MD5 dùng ORACLE, HŨ dùng ensemble cũ ============ */
 async function handlePredict(tbl, env, ctx, force) {
   await loadKvTable(tbl, env);
   const mem = memByTable[tbl.id];
@@ -1113,15 +1256,77 @@ async function handlePredict(tbl, env, ctx, force) {
   settlePending(tbl);
 
   const latest = mem.history[0] || null;
-  const records = mem.history.slice().reverse();
-  const n = records.length;
+  const recordsSorted = mem.history.slice().reverse(); // cũ → mới
+  const n = recordsSorted.length;
   if (n < 30) return json({ success: false, error: 'du lieu qua it (<30 phien)', table: tbl.id, n }, 503);
 
-  const regime = computeRegime(records, tbl.id);
-  const { strategies, accs } = walkForward(records, tbl.id);
+  /* ===== MD5 → ORACLE-ULTRA ===== */
+  if (tbl.id === 'md5') {
+    const oracle = getOracle('md5');
+    // Đồng bộ pending cho oracle từ mem.pending
+    if (mem.pending && !oracle.pending) {
+      oracle.pending = { pick: mem.pending.du_doan_tx, pT: 0.5, models: {}, conf: (mem.pending.tin_cay || 50) / 100, phien: mem.pending.phien };
+    }
+    // Nếu mem.pending đã settle (có kết quả phiên mới) → learn cho oracle
+    if (oracle.pending && oracle.pending.phien && latest && String(latest.phien) === String(oracle.pending.phien)) {
+      const res = oracle.learnActual(txShort(latest.tx));
+      if (res && res.deepAnalyze) oracle.lastDeepAnalyze = res.deepAnalyze;
+    }
+
+    const result = oracle.analyze(recordsSorted);
+    if (!result.ok) return json({ success: false, error: result.error, table: 'md5' }, 503);
+
+    const v = result.verdict;
+    const nextPhien = latest ? String(Number(latest.phien) + 1) : '1';
+    const du_doan = v.pick === 'T' ? 'TÀI' : 'XỈU';
+    const du_doan_tx = v.pick;
+    const confPct = Math.round(v.conf * 100);
+
+    // Tạo pending mới cho phiên tiếp
+    if (!mem.pending || String(mem.pending.phien) !== nextPhien) {
+      mem.pending = {
+        phien: nextPhien, du_doan, du_doan_tx,
+        tin_cay: confPct,
+        trang_thai: '⏳ CHỜ KẾT QUẢ', icon: '⏳', ket_qua_tx: null,
+      };
+    }
+    // Đồng bộ pending cho oracle
+    oracle.pending = { pick: v.pick, pT: result.ensemble.pT, models: result.models, conf: v.conf, phien: nextPhien };
+
+    await saveKvTable(tbl, env, ctx);
+    return json({
+      success: true,
+      table: 'md5', table_name: tbl.name,
+      algo: 'oracle-ultra-8tier',
+      offline_mode: mem.offlineMode,
+      latency_ms: mem.lastLatencyMs,
+      phien_next: nextPhien,
+      phien_truoc: latest ? {
+        phien: latest.phien, d1: latest.d1, d2: latest.d2, d3: latest.d3,
+        tong: latest.tong, tx: txShort(latest.tx), chan_le: latest.chan_le
+      } : null,
+      lichsu_: mem.history.map(x => txShort(x.tx)).join(''),
+      du_doan, du_doan_tx, tin_cay: confPct,
+      n_input: n,
+      oracle: result,
+      cho_ket_qua: { icon: mem.pending.icon, trang_thai: mem.pending.trang_thai, phien: mem.pending.phien, du_doan: mem.pending.du_doan, ket_qua: mem.pending.ket_qua_tx },
+      lich_su_doi_soat: mem.doiSoat.slice(0, 20),
+      tong_ket_doi_soat: {
+        tong: mem.doiSoat.length,
+        dung: mem.doiSoat.filter(x => x.dung).length,
+        sai: mem.doiSoat.filter(x => !x.dung).length,
+        ty_le: mem.doiSoat.length ? Math.round((mem.doiSoat.filter(x => x.dung).length / mem.doiSoat.length) * 100) : 0,
+      },
+      consensus: { ratio: v.agree, risk_level: v.level, confidence_calibrated: v.conf },
+    });
+  }
+
+  /* ===== HŨ → ENSEMBLE 16 STRATEGIES (giữ nguyên) ===== */
+  const regime = computeRegimeHu(recordsSorted);
+  const { strategies, accs } = walkForwardHu(recordsSorted);
   const { weights, rates, drifts } = computeAdaptiveWeights(accs);
-  const ens = new WeightedEnsemble(weights, strategies, tbl.id);
-  for (const rec of records) ens.update(rec.tx, rec);
+  const ens = new WeightedEnsembleHu(weights, strategies);
+  for (const rec of recordsSorted) ens.update(rec.tx, rec);
   const pred = ens.predict(regime);
 
   const nextPhien = latest ? String(Number(latest.phien) + 1) : '1';
@@ -1137,22 +1342,13 @@ async function handlePredict(tbl, env, ctx, force) {
   await saveKvTable(tbl, env, ctx);
   return json({
     success: true,
-    table: tbl.id,
-    table_name: tbl.name,
-    algo: tbl.id === 'md5' ? 'ensemble-v9-md5-18strat' : 'ensemble-v9-hu-16strat',
+    table: tbl.id, table_name: tbl.name,
+    algo: 'ensemble-v9-hu-16strat',
     strategy_count: strategies.length,
     offline_mode: mem.offlineMode,
     latency_ms: mem.lastLatencyMs,
     regime,
-    consensus: {
-      ratio: round4(pred.consensus),
-      tai_votes: pred.taiVotes,
-      xiu_votes: pred.xiuVotes,
-      weighted_margin: pred.weighted_margin,
-      risk_level: riskLevel,
-      confidence_calibrated: pred.confidence_calibrated,
-      prob_calibration_gap: pred.prob_calibration_gap,
-    },
+    consensus: { ratio: round4(pred.consensus), tai_votes: pred.taiVotes, xiu_votes: pred.xiuVotes, risk_level: riskLevel },
     phien_next: nextPhien,
     phien_truoc: latest ? { phien: latest.phien, d1: latest.d1, d2: latest.d2, d3: latest.d3, tong: latest.tong, tx: txShort(latest.tx), chan_le: latest.chan_le } : null,
     lichsu_: mem.history.map(x => txShort(x.tx)).join(''),
@@ -1161,15 +1357,9 @@ async function handlePredict(tbl, env, ctx, force) {
     weights: objRound(weights, 4),
     strategy_accuracy: objRound(rates, 4),
     strategy_drifts: objRound(drifts, 4),
-    top_strategies: Object.entries(weights)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 5)
-      .map(([name, w]) => ({
-        name,
-        weight: round4(w),
-        acc: round4(rates[name] || 0),
-        drift: round4(drifts[name] || 0),
-      })),
+    top_strategies: Object.entries(weights).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([name, w]) => ({
+      name, weight: round4(w), acc: round4(rates[name] || 0), drift: round4(drifts[name] || 0),
+    })),
     cho_ket_qua: { icon: mem.pending.icon, trang_thai: mem.pending.trang_thai, phien: mem.pending.phien, du_doan: mem.pending.du_doan, ket_qua: mem.pending.ket_qua_tx },
     lich_su_doi_soat: mem.doiSoat.slice(0, 20),
     tong_ket_doi_soat: {
@@ -1206,10 +1396,8 @@ export default {
         const scope = validScopes.includes(body.scope) ? body.scope : 'full_api';
         const maxDevices = Math.max(0, Number(body.maxDevices || 0));
         const rec = {
-          note: String(body.note || '').slice(0, 80),
-          scope, maxDevices, devices: [],
-          limit: Math.max(0, Number(body.limit || 0)),
-          used: 0, createdAt: now,
+          note: String(body.note || '').slice(0, 80), scope, maxDevices, devices: [],
+          limit: Math.max(0, Number(body.limit || 0)), used: 0, createdAt: now,
           expiresAt: Number(body.ttlMs || 0) > 0 ? now + Number(body.ttlMs) : 0,
           lastUsedAt: 0, revoked: false,
         };
@@ -1265,14 +1453,16 @@ export default {
 
     if (pathname === '/health') {
       return json({
-        status: 'ok', algo: 'ensemble-v9-split',
+        status: 'ok', algo: 'oracle-ultra+hu-ensemble',
         md5: {
           history: memByTable.md5.history.length,
           offline_mode: memByTable.md5.offlineMode,
           latency_ms: memByTable.md5.lastLatencyMs,
           err: memByTable.md5.lastErr,
-          strategies: 18,
-          algo: 'ensemble-v9-md5-18strat',
+          algo: 'oracle-ultra-8tier',
+          oracle_mode: oracleStore.md5 ? oracleStore.md5.mode : 'NOT_INIT',
+          oracle_regime_score: oracleStore.md5 ? round4(oracleStore.md5.regimeScore) : 0,
+          oracle_loss_streak: oracleStore.md5 ? oracleStore.md5.lossStreak : 0,
         },
         hu: {
           history: memByTable.hu.history.length,
