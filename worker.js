@@ -1,7 +1,6 @@
 /**
  * ZEUSS TAIXIU v11 · Cloudflare Worker
- * - Bàn HŨ: giữ nguyên CheatDetector → DualAI → SelfLearning (UltraDicePattern + LC79Hu)
- * - Bàn MD5: thuật toán tt minh 10g2 (HASH_DEEP_DB, MD5_BIT_DB, MD5_NGRAM_DB, MD5_HAMMING_DB, MD5_DELTA_DB, MD5_HEX_DIGIT_DB, MD5_SUM_MOD_DB, 16 algo, full_bridge_predict_adaptive, apply_recovery)
+ * - Cả 2 bàn HŨ & MD5: DualAI (CheatDetector → DualAI [UltraDicePattern + LC79Hu/LC79MD5] → SelfLearning) [10g2 disabled]
  * - Owner: @cskhzeuss9
  */
 
@@ -265,9 +264,147 @@ class HuPredictor {
   }
 }
 
+
+/* =========================================================================
+   DUAL AI TỔNG HỢP (từ lc79(2bàn).txt) DÙNG CHUNG CHO CẢ 2 BÀN HŨ & MD5
+   (Giữ nguyên toàn bộ code cũ phía trên & phía dưới, không xoá)
+   ========================================================================= */
+class LC79MD5 {
+  getPrediction(history) {
+    if (!history || history.length < 10) return null;
+    const seq = history.map(r => r.tx === TAI ? 'T' : 'X');
+    const n = seq.length;
+    const last = seq[n - 1];
+    let curStreak = 1;
+    for (let i = n - 2; i >= 0 && seq[i] === last; i--) curStreak++;
+    // Đếm xen kẽ gần đây
+    let altLen = 1;
+    for (let i = n - 1; i >= 1; i--) { if (seq[i] !== seq[i - 1]) altLen++; else break; }
+    // Trọng số MD5: ưu tiên bắt cầu bệt/đảo và xu hướng 10 phiên gần nhất
+    const recent10 = seq.slice(-10);
+    const t10 = recent10.filter(c => c === 'T').length;
+    let scoreT = 0, scoreX = 0;
+    if (altLen >= 4) {
+      if (last === 'T') scoreX += 25; else scoreT += 25;
+    } else if (curStreak >= 4) {
+      if (last === 'T') scoreT += 22; else scoreX += 22;
+    } else if (curStreak === 1) {
+      if (last === 'T') scoreX += 12; else scoreT += 12;
+    }
+    if (t10 >= 7) scoreX += 18;
+    else if (t10 <= 3) scoreT += 18;
+    else if (t10 >= 6) scoreT += 8;
+    else if (t10 <= 4) scoreX += 8;
+    const totalScore = scoreT + scoreX;
+    if (totalScore === 0) return { prediction: last === 'T' ? 'xỉu' : 'tài', confidence: 62, usedAlgo: 'lc79_md5_fallback' };
+    const pT = scoreT / totalScore;
+    return { prediction: pT >= 0.5 ? 'tài' : 'xỉu', confidence: clamp(Math.round(Math.abs(pT - 0.5) * 150 + 55), 55, 92), usedAlgo: 'lc79_md5' };
+  }
+}
+
+class DualAI {
+  constructor(gameType) {
+    this.gameType = gameType;
+    this.ultra = new UltraDicePattern();
+    if (gameType === 'hu') {
+      this.lc79 = new LC79Hu();
+    } else {
+      this.lc79 = new LC79MD5();
+    }
+    this.weights = { ultra: 0.6, lc79: 0.4 };
+  }
+  updateWeights(ultraScore, lc79Score) {
+    const total = ultraScore + lc79Score;
+    if (total > 0) {
+      this.weights = { ultra: ultraScore / total, lc79: lc79Score / total };
+    }
+  }
+  getPrediction(history) {
+    const ultraResult = this.ultra.getPrediction(history);
+    const lc79Result = this.lc79.getPrediction(history);
+    let finalPred = null;
+    let finalConf = 0;
+    let usedAlgo = '';
+    if (ultraResult && !lc79Result) {
+      finalPred = ultraResult.prediction;
+      finalConf = ultraResult.confidence;
+      usedAlgo = 'ultra';
+    } else if (!ultraResult && lc79Result) {
+      finalPred = lc79Result.prediction;
+      finalConf = lc79Result.confidence;
+      usedAlgo = 'lc79';
+    } else if (ultraResult && lc79Result) {
+      const ultraWeight = this.weights.ultra;
+      const lc79Weight = this.weights.lc79;
+      if (ultraResult.prediction === lc79Result.prediction) {
+        finalPred = ultraResult.prediction;
+        finalConf = Math.min(98, Math.round((ultraResult.confidence + lc79Result.confidence) / 1.8));
+        usedAlgo = 'hybrid-agree';
+      } else {
+        const ultraScore = ultraResult.confidence * ultraWeight;
+        const lc79Score = lc79Result.confidence * lc79Weight;
+        if (ultraScore > lc79Score) {
+          finalPred = ultraResult.prediction;
+          finalConf = ultraResult.confidence;
+          usedAlgo = 'hybrid-ultra';
+        } else {
+          finalPred = lc79Result.prediction;
+          finalConf = lc79Result.confidence;
+          usedAlgo = 'hybrid-lc79';
+        }
+      }
+    } else {
+      const lastTx = history[history.length - 1]?.tx;
+      finalPred = lastTx === 'T' ? 'xỉu' : 'tài';
+      finalConf = 70;
+      usedAlgo = 'fallback';
+    }
+    return { prediction: finalPred, confidence: Math.round(finalConf), usedAlgo };
+  }
+}
+
+class Lc79Predictor {
+  constructor(gameType) {
+    this.gameType = gameType;
+    this.cheatDetector = new CheatDetector();
+    this.dualAI = new DualAI(gameType);
+    this.selfLearning = new SelfLearning();
+  }
+  getPrediction(history) {
+    if (!history || history.length < 10) return null;
+    const isCheating = this.cheatDetector.detectAnomaly(history);
+    const cheatAdvice = this.cheatDetector.getCheatAdvice();
+    let prediction = this.dualAI.getPrediction(history);
+    if (cheatAdvice === 'reverse') {
+      const originalPred = prediction.prediction;
+      prediction.prediction = originalPred === 'tài' ? 'xỉu' : 'tài';
+      prediction.confidence = Math.min(98, prediction.confidence + 5);
+      console.log(`🛡️ [${this.gameType.toUpperCase()}] PHÁT HIỆN CẦU BỊP! Đảo ngược: ${originalPred} → ${prediction.prediction}`);
+    } else if (cheatAdvice === 'caution') {
+      prediction.confidence = Math.max(70, prediction.confidence - 3);
+    } else if (cheatAdvice === 'reduce_confidence') {
+      prediction.confidence = Math.max(65, prediction.confidence - 5);
+    }
+    const finalPrediction = this.selfLearning.applyReverse(prediction.prediction);
+    this.selfLearning.lastPrediction = finalPrediction;
+    this.selfLearning.lastAlgorithm = prediction.usedAlgo;
+    let finalConfidence = this.selfLearning.getConfidenceAdjustment(prediction.confidence);
+    console.log(`🎯 [${this.gameType.toUpperCase()}] Dự đoán: ${finalPrediction} (${finalConfidence}%) | Algo: ${prediction.usedAlgo} | Reverse: ${this.selfLearning.reverseMode}`);
+    return {
+      prediction: finalPrediction,
+      confidence: finalConfidence,
+      usedAlgo: prediction.usedAlgo,
+      reverseMode: this.selfLearning.reverseMode,
+      cheatDetected: cheatAdvice !== 'normal',
+      cheatProbability: this.cheatDetector.cheatProbability,
+    };
+  }
+}
+
+/* [DISABLED 10g2 - Giữ nguyên code cũ, không xoá]
 /* =========================================================================
    THUẬT TOÁN BÀN MD5: tt minh 10g2 (JS port đầy đủ, giữ nguyên tên DB & algo)
-   ========================================================================= */
+   ========================================================================= *\/
 const MAX_CONFIDENCE_MD5 = 90;
 const REPLAY_N_MD5 = 50;
 
@@ -847,10 +984,13 @@ class Md5MinhPredictor {
   }
 }
 
+
+*/
+
 const predictorStore = { md5: null, hu: null };
 function getPredictor(tableId) {
   if (!predictorStore[tableId]) {
-    predictorStore[tableId] = tableId === 'md5' ? new Md5MinhPredictor() : new HuPredictor();
+    predictorStore[tableId] = new Lc79Predictor(tableId);
   }
   return predictorStore[tableId];
 }
@@ -1124,6 +1264,9 @@ document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==
 </body>
 </html>`;
 }
+const PIP_UI_MD5 = '<!DOCTYPE html>\n<html lang="vi">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>ZeussS · INFERNO PIP V5</title>\n  <style>\n    * { box-sizing: border-box; margin: 0; padding: 0; }\n    html, body {\n      width: 100%;\n      height: 100%;\n      overflow: hidden;\n      background: #0b060a;\n      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    }\n\n    #game-frame {\n      width: 100vw;\n      height: 100vh;\n      border: none;\n      display: block;\n    }\n\n    /* Nút "=" cố định ở góc màn hình */\n    #menu-toggle {\n      position: fixed;\n      top: 10px;\n      left: 10px;\n      z-index: 10000;\n      width: 28px;\n      height: 28px;\n      border-radius: 6px;\n      border: 1px solid rgba(255, 255, 255, 0.25);\n      background: rgba(16, 10, 14, 0.92);\n      color: #f8fafc;\n      font-size: 14px;\n      font-weight: 900;\n      cursor: pointer;\n      display: flex;\n      align-items: center;\n      justify-content: center;\n      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);\n    }\n    #menu-toggle:hover { filter: brightness(1.2); }\n\n    /* Menu thả ra khi ấn "=" */\n    #quick-menu {\n      display: none;\n      position: fixed;\n      top: 44px;\n      left: 10px;\n      z-index: 10000;\n      flex-direction: column;\n      gap: 4px;\n      width: 138px;\n      padding: 6px;\n      border-radius: 8px;\n      background: rgba(15, 9, 13, 0.96);\n      border: 1px solid rgba(255, 255, 255, 0.18);\n      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.7);\n    }\n    #quick-menu.open { display: flex; }\n    #quick-menu button {\n      border: 1px solid rgba(255, 255, 255, 0.16);\n      background: rgba(255, 255, 255, 0.08);\n      color: #f8fafc;\n      border-radius: 6px;\n      padding: 5px 7px;\n      font-size: 10px;\n      font-weight: 800;\n      text-align: left;\n      cursor: pointer;\n      font-family: inherit;\n    }\n    #quick-menu button:hover { background: rgba(255, 255, 255, 0.18); }\n\n    /* UI INFERNO PIP V5 thu nhỏ gọn, kéo thả toàn bộ khung */\n    #pip-ui {\n      --accent: #ff2d55;\n      --accent-soft: rgba(255, 45, 85, 0.24);\n      --border: rgba(255, 90, 120, 0.6);\n      --glow: 0 0 12px rgba(255, 45, 85, 0.55);\n\n      position: fixed;\n      top: 48px;\n      right: 14px;\n      z-index: 9999;\n      width: 158px;\n      padding: 5px 7px 6px;\n      border-radius: 8px;\n      background: linear-gradient(180deg, rgba(24, 10, 16, 0.96), rgba(11, 6, 10, 0.97));\n      border: 1px solid var(--border);\n      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.75), var(--glow);\n      color: var(--accent);\n      user-select: none;\n      -webkit-user-select: none;\n      touch-action: none;\n      cursor: grab;\n      transform-origin: center center;\n    }\n    #pip-ui:active { cursor: grabbing; }\n\n    /* Khi dự đoán XỈU -> TOÀN BỘ chữ, viền, thanh tỉ lệ chuyển XANH LÁ */\n    #pip-ui.is-xiu {\n      --accent: #22c55e;\n      --accent-soft: rgba(34, 197, 94, 0.24);\n      --border: rgba(34, 197, 94, 0.65);\n      --glow: 0 0 12px rgba(34, 197, 94, 0.55);\n      background: linear-gradient(180deg, rgba(8, 22, 15, 0.96), rgba(6, 13, 10, 0.97));\n    }\n\n    #pip-ui.hidden { display: none; }\n\n    .pip-top-tag {\n      font-size: 7.5px;\n      font-weight: 800;\n      letter-spacing: 0.8px;\n      text-align: right;\n      color: var(--accent);\n      opacity: 0.9;\n      margin-bottom: 2px;\n      pointer-events: none;\n    }\n\n    .pip-bar-line {\n      height: 2px;\n      border-radius: 999px;\n      background: linear-gradient(90deg, #3b82f6, var(--accent));\n      margin-bottom: 5px;\n      pointer-events: none;\n    }\n\n    .pip-header {\n      display: flex;\n      align-items: center;\n      justify-content: space-between;\n      gap: 4px;\n      margin-bottom: 4px;\n      pointer-events: none;\n    }\n\n    .pip-mode {\n      font-size: 8.5px;\n      font-weight: 900;\n      color: #60a5fa;\n      letter-spacing: 0.5px;\n    }\n    #pip-ui.is-xiu .pip-mode { color: var(--accent); }\n\n    .pip-session {\n      font-size: 8.5px;\n      font-weight: 800;\n      padding: 1px 4px;\n      border-radius: 4px;\n      background: rgba(255, 255, 255, 0.06);\n      border: 1px solid var(--border);\n      color: var(--accent);\n    }\n\n    .pip-pick {\n      text-align: center;\n      font-size: 24px;\n      font-weight: 900;\n      letter-spacing: 2px;\n      line-height: 1.1;\n      padding: 6px 0 7px;\n      color: var(--accent);\n      text-shadow: 0 0 14px var(--accent-soft), 0 0 6px var(--accent);\n      pointer-events: none;\n    }\n\n    .pip-rate-head {\n      display: flex;\n      justify-content: space-between;\n      align-items: center;\n      font-size: 8px;\n      font-weight: 800;\n      letter-spacing: 0.3px;\n      color: var(--accent);\n      margin-bottom: 3px;\n      pointer-events: none;\n    }\n\n    .pip-track {\n      width: 100%;\n      height: 4.5px;\n      border-radius: 999px;\n      background: rgba(255, 255, 255, 0.09);\n      overflow: hidden;\n      margin-bottom: 4px;\n      pointer-events: none;\n    }\n    .pip-fill {\n      height: 100%;\n      width: 50%;\n      background: var(--accent);\n      box-shadow: 0 0 8px var(--accent);\n      transition: width 0.3s ease;\n    }\n\n    .pip-status {\n      font-size: 7.5px;\n      font-weight: 800;\n      letter-spacing: 0.4px;\n      color: var(--accent);\n      opacity: 0.9;\n      white-space: nowrap;\n      overflow: hidden;\n      text-overflow: ellipsis;\n      pointer-events: none;\n    }\n  </style>\n</head>\n<body>\n  <iframe id="game-frame" src="https://play.lc79.cool" allow="autoplay; fullscreen"></iframe>\n\n  <button id="menu-toggle" title="Menu UI">=</button>\n  <div id="quick-menu">\n    <button id="act-rotate">↻ Xoay UI (0°/90°/180°/270°)</button>\n    <button id="act-hide">👁 Ẩn / Hiện UI</button>\n    <button id="act-reset">↺ Reset vị trí UI</button>\n  </div>\n\n  <div id="pip-ui" aria-label="INFERNO PIP V5">\n    <div class="pip-top-tag">INFERNO PIP V5</div>\n    <div class="pip-bar-line"></div>\n    <div class="pip-header">\n      <span class="pip-mode">MD5</span>\n      <span class="pip-session" id="pip-session">#---</span>\n    </div>\n    <div class="pip-pick" id="pip-pick">---</div>\n    <div class="pip-rate-head">\n      <span>TỈ LỆ THẮNG</span>\n      <span id="pip-rate">--%</span>\n    </div>\n    <div class="pip-track">\n      <div class="pip-fill" id="pip-fill"></div>\n    </div>\n    <div class="pip-status" id="pip-status">STATUS: CONNECTING</div>\n  </div>\n\n  <script>\n    (() => {\n      const API_URL = "https://xinchaonam2027-loce79.adamzeus28.workers.dev/predict/md5?token=ZEUSS_679c4YDXSgyCXmYgspgz";\n\n      const menuToggle = document.getElementById("menu-toggle");\n      const quickMenu = document.getElementById("quick-menu");\n      const pipUi = document.getElementById("pip-ui");\n\n      const elSession = document.getElementById("pip-session");\n      const elPick = document.getElementById("pip-pick");\n      const elRate = document.getElementById("pip-rate");\n      const elFill = document.getElementById("pip-fill");\n      const elStatus = document.getElementById("pip-status");\n\n      let rotDeg = 0;\n      let isHidden = false;\n\n      function applyTransform() {\n        pipUi.style.transform = `rotate(${rotDeg}deg)`;\n      }\n\n      menuToggle.addEventListener("click", (e) => {\n        e.stopPropagation();\n        quickMenu.classList.toggle("open");\n      });\n      document.addEventListener("click", (e) => {\n        if (!quickMenu.contains(e.target) && e.target !== menuToggle) {\n          quickMenu.classList.remove("open");\n        }\n      });\n\n      document.getElementById("act-rotate").addEventListener("click", () => {\n        rotDeg = (rotDeg + 90) % 360;\n        applyTransform();\n      });\n\n      document.getElementById("act-hide").addEventListener("click", (e) => {\n        isHidden = !isHidden;\n        pipUi.classList.toggle("hidden", isHidden);\n        e.target.textContent = isHidden ? "👁 Hiện UI" : "👁 Ẩn / Hiện UI";\n      });\n\n      document.getElementById("act-reset").addEventListener("click", () => {\n        rotDeg = 0;\n        pipUi.style.left = "auto";\n        pipUi.style.top = "48px";\n        pipUi.style.right = "14px";\n        applyTransform();\n      });\n\n      let dragging = false, dx = 0, dy = 0, activePointerId = null;\n\n      function startDrag(clientX, clientY) {\n        dragging = true;\n        const r = pipUi.getBoundingClientRect();\n        dx = clientX - r.left;\n        dy = clientY - r.top;\n        pipUi.style.left = `${r.left}px`;\n        pipUi.style.top = `${r.top}px`;\n        pipUi.style.right = "auto";\n      }\n\n      function moveDrag(clientX, clientY) {\n        if (!dragging) return;\n        const r = pipUi.getBoundingClientRect();\n        const maxX = window.innerWidth - r.width - 6;\n        const maxY = window.innerHeight - r.height - 6;\n        const nextLeft = Math.min(Math.max(6, clientX - dx), Math.max(6, maxX));\n        const nextTop = Math.min(Math.max(6, clientY - dy), Math.max(6, maxY));\n        pipUi.style.left = `${nextLeft}px`;\n        pipUi.style.top = `${nextTop}px`;\n      }\n\n      function endDrag() {\n        dragging = false;\n        activePointerId = null;\n      }\n\n      if (window.PointerEvent) {\n        pipUi.addEventListener("pointerdown", (e) => {\n          if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;\n          activePointerId = e.pointerId;\n          try { pipUi.setPointerCapture(e.pointerId); } catch (_) {}\n          startDrag(e.clientX, e.clientY);\n          e.preventDefault();\n        });\n        pipUi.addEventListener("pointermove", (e) => {\n          if (!dragging || e.pointerId !== activePointerId) return;\n          moveDrag(e.clientX, e.clientY);\n        });\n        pipUi.addEventListener("pointerup", endDrag);\n        pipUi.addEventListener("pointercancel", endDrag);\n      } else {\n        pipUi.addEventListener("mousedown", (e) => {\n          if (e.button !== 0) return;\n          startDrag(e.clientX, e.clientY);\n          e.preventDefault();\n        });\n        window.addEventListener("mousemove", (e) => moveDrag(e.clientX, e.clientY));\n        window.addEventListener("mouseup", endDrag);\n        pipUi.addEventListener("touchstart", (e) => {\n          const t = e.touches[0];\n          if (t) startDrag(t.clientX, t.clientY);\n        }, { passive: false });\n        window.addEventListener("touchmove", (e) => {\n          if (!dragging) return;\n          const t = e.touches[0];\n          if (t) {\n            e.preventDefault();\n            moveDrag(t.clientX, t.clientY);\n          }\n        }, { passive: false });\n        window.addEventListener("touchend", endDrag);\n      }\n\n      function pickVal(obj, keys, depth = 0) {\n        if (!obj || typeof obj !== "object" || depth > 4) return undefined;\n        for (const k of keys) {\n          if (obj[k] !== undefined && obj[k] !== null && obj[k] !== "") return obj[k];\n        }\n        for (const v of Object.values(obj)) {\n          if (v && typeof v === "object") {\n            const found = pickVal(v, keys, depth + 1);\n            if (found !== undefined) return found;\n          }\n        }\n        return undefined;\n      }\n\n      function nextSession(raw) {\n        if (raw === undefined || raw === null || raw === "---") return "---";\n        const s = String(raw).trim();\n        if (/^\\d+$/.test(s)) return (BigInt(s) + 1n).toString();\n        const m = s.match(/^(.*?)(\\d+)$/);\n        return m ? m[1] + (BigInt(m[2]) + 1n).toString() : s;\n      }\n\n      function parseApi(rawText) {\n        let data;\n        try { data = JSON.parse(rawText); } catch (_) {\n          const ms = rawText.match(/(?:phiên|session|round|issue)[#:\\s-]*([A-Za-z0-9_-]+)/i);\n          const mp = rawText.match(/\\b(tài|tai|xỉu|xiu)\\b/i);\n          const mc = rawText.match(/(\\d{1,3}(?:\\.\\d+)?)\\s*%/);\n          return {\n            phien: nextSession(ms ? ms[1] : "---"),\n            pick: mp ? (/tài|tai/i.test(mp[1]) ? "TÀI" : "XỈU") : "---",\n            rate: mc ? parseFloat(mc[1]) : null,\n          };\n        }\n\n        const nextS = pickVal(data, ["next_phien", "next_session", "next_round", "phien_tiep", "phien_sau"]);\n        const baseS = pickVal(data, ["phien", "session", "round", "issue", "id", "turn", "game_id"]);\n        const phien = nextS !== undefined ? String(nextS) : nextSession(baseS ?? "---");\n\n        const rawPick = String(pickVal(data, [\n          "du_doan", "dudoan", "prediction", "pick", "ket_qua", "ketqua", "result", "cmd", "chot"\n        ]) ?? "").toUpperCase();\n\n        let pick = "---";\n        if (rawPick.includes("TÀI") || rawPick.includes("TAI") || rawPick === "T") pick = "TÀI";\n        else if (rawPick.includes("XỈU") || rawPick.includes("XIU") || rawPick === "X") pick = "XỈU";\n        else if (rawPick) pick = rawPick;\n\n        let rate = pickVal(data, ["tin_cay", "tincay", "confidence", "accuracy", "rate", "percent", "ty_le"]);\n        if (typeof rate === "number" && rate > 0 && rate <= 1) rate = rate * 100;\n        const numRate = rate !== undefined ? parseFloat(String(rate).replace(/%$/, "")) : null;\n\n        return { phien, pick, rate: Number.isFinite(numRate) ? numRate : null };\n      }\n\n      let busy = false;\n      async function poll() {\n        if (busy) return;\n        busy = true;\n        try {\n          const sep = API_URL.includes("?") ? "&" : "?";\n          const res = await fetch(`${API_URL}${sep}_t=${Date.now()}`, { cache: "no-store", mode: "cors" });\n          if (!res.ok) throw new Error(`HTTP ${res.status}`);\n          const { phien, pick, rate } = parseApi(await res.text());\n\n          elSession.textContent = `#${phien}`;\n          elPick.textContent = pick;\n          pipUi.classList.toggle("is-xiu", pick === "XỈU");\n\n          if (rate !== null) {\n            const clamped = Math.max(0, Math.min(100, rate));\n            elRate.textContent = `${clamped.toFixed(1)}%`;\n            elFill.style.width = `${clamped}%`;\n          } else {\n            elRate.textContent = "--%";\n            elFill.style.width = "0%";\n          }\n          elStatus.textContent = "STATUS: ACTIVE";\n        } catch (err) {\n          elStatus.textContent = `STATUS: ${err.message.toUpperCase()}`;\n        } finally {\n          busy = false;\n        }\n      }\n\n      poll();\n      setInterval(poll, 4000);\n    })();\n  </script>\n</body>\n</html>';
+const PIP_UI_HU = '<!DOCTYPE html>\n<html lang="vi">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>ZeussS · INFERNO PIP V5</title>\n  <style>\n    * { box-sizing: border-box; margin: 0; padding: 0; }\n    html, body {\n      width: 100%;\n      height: 100%;\n      overflow: hidden;\n      background: #0b060a;\n      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    }\n\n    #game-frame {\n      width: 100vw;\n      height: 100vh;\n      border: none;\n      display: block;\n    }\n\n    /* Nút "=" cố định ở góc màn hình */\n    #menu-toggle {\n      position: fixed;\n      top: 10px;\n      left: 10px;\n      z-index: 10000;\n      width: 28px;\n      height: 28px;\n      border-radius: 6px;\n      border: 1px solid rgba(255, 255, 255, 0.25);\n      background: rgba(16, 10, 14, 0.92);\n      color: #f8fafc;\n      font-size: 14px;\n      font-weight: 900;\n      cursor: pointer;\n      display: flex;\n      align-items: center;\n      justify-content: center;\n      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);\n    }\n    #menu-toggle:hover { filter: brightness(1.2); }\n\n    /* Menu thả ra khi ấn "=" */\n    #quick-menu {\n      display: none;\n      position: fixed;\n      top: 44px;\n      left: 10px;\n      z-index: 10000;\n      flex-direction: column;\n      gap: 4px;\n      width: 138px;\n      padding: 6px;\n      border-radius: 8px;\n      background: rgba(15, 9, 13, 0.96);\n      border: 1px solid rgba(255, 255, 255, 0.18);\n      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.7);\n    }\n    #quick-menu.open { display: flex; }\n    #quick-menu button {\n      border: 1px solid rgba(255, 255, 255, 0.16);\n      background: rgba(255, 255, 255, 0.08);\n      color: #f8fafc;\n      border-radius: 6px;\n      padding: 5px 7px;\n      font-size: 10px;\n      font-weight: 800;\n      text-align: left;\n      cursor: pointer;\n      font-family: inherit;\n    }\n    #quick-menu button:hover { background: rgba(255, 255, 255, 0.18); }\n\n    /* UI INFERNO PIP V5 thu nhỏ gọn, kéo thả toàn bộ khung */\n    #pip-ui {\n      --accent: #ff2d55;\n      --accent-soft: rgba(255, 45, 85, 0.24);\n      --border: rgba(255, 90, 120, 0.6);\n      --glow: 0 0 12px rgba(255, 45, 85, 0.55);\n\n      position: fixed;\n      top: 48px;\n      right: 14px;\n      z-index: 9999;\n      width: 158px;\n      padding: 5px 7px 6px;\n      border-radius: 8px;\n      background: linear-gradient(180deg, rgba(24, 10, 16, 0.96), rgba(11, 6, 10, 0.97));\n      border: 1px solid var(--border);\n      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.75), var(--glow);\n      color: var(--accent);\n      user-select: none;\n      -webkit-user-select: none;\n      touch-action: none;\n      cursor: grab;\n      transform-origin: center center;\n    }\n    #pip-ui:active { cursor: grabbing; }\n\n    /* Khi dự đoán XỈU -> TOÀN BỘ chữ, viền, thanh tỉ lệ chuyển XANH LÁ */\n    #pip-ui.is-xiu {\n      --accent: #22c55e;\n      --accent-soft: rgba(34, 197, 94, 0.24);\n      --border: rgba(34, 197, 94, 0.65);\n      --glow: 0 0 12px rgba(34, 197, 94, 0.55);\n      background: linear-gradient(180deg, rgba(8, 22, 15, 0.96), rgba(6, 13, 10, 0.97));\n    }\n\n    #pip-ui.hidden { display: none; }\n\n    .pip-top-tag {\n      font-size: 7.5px;\n      font-weight: 800;\n      letter-spacing: 0.8px;\n      text-align: right;\n      color: var(--accent);\n      opacity: 0.9;\n      margin-bottom: 2px;\n      pointer-events: none;\n    }\n\n    .pip-bar-line {\n      height: 2px;\n      border-radius: 999px;\n      background: linear-gradient(90deg, #3b82f6, var(--accent));\n      margin-bottom: 5px;\n      pointer-events: none;\n    }\n\n    .pip-header {\n      display: flex;\n      align-items: center;\n      justify-content: space-between;\n      gap: 4px;\n      margin-bottom: 4px;\n      pointer-events: none;\n    }\n\n    .pip-mode {\n      font-size: 8.5px;\n      font-weight: 900;\n      color: #60a5fa;\n      letter-spacing: 0.5px;\n    }\n    #pip-ui.is-xiu .pip-mode { color: var(--accent); }\n\n    .pip-session {\n      font-size: 8.5px;\n      font-weight: 800;\n      padding: 1px 4px;\n      border-radius: 4px;\n      background: rgba(255, 255, 255, 0.06);\n      border: 1px solid var(--border);\n      color: var(--accent);\n    }\n\n    .pip-pick {\n      text-align: center;\n      font-size: 24px;\n      font-weight: 900;\n      letter-spacing: 2px;\n      line-height: 1.1;\n      padding: 6px 0 7px;\n      color: var(--accent);\n      text-shadow: 0 0 14px var(--accent-soft), 0 0 6px var(--accent);\n      pointer-events: none;\n    }\n\n    .pip-rate-head {\n      display: flex;\n      justify-content: space-between;\n      align-items: center;\n      font-size: 8px;\n      font-weight: 800;\n      letter-spacing: 0.3px;\n      color: var(--accent);\n      margin-bottom: 3px;\n      pointer-events: none;\n    }\n\n    .pip-track {\n      width: 100%;\n      height: 4.5px;\n      border-radius: 999px;\n      background: rgba(255, 255, 255, 0.09);\n      overflow: hidden;\n      margin-bottom: 4px;\n      pointer-events: none;\n    }\n    .pip-fill {\n      height: 100%;\n      width: 50%;\n      background: var(--accent);\n      box-shadow: 0 0 8px var(--accent);\n      transition: width 0.3s ease;\n    }\n\n    .pip-status {\n      font-size: 7.5px;\n      font-weight: 800;\n      letter-spacing: 0.4px;\n      color: var(--accent);\n      opacity: 0.9;\n      white-space: nowrap;\n      overflow: hidden;\n      text-overflow: ellipsis;\n      pointer-events: none;\n    }\n  </style>\n</head>\n<body>\n  <iframe id="game-frame" src="https://play.lc79.cool" allow="autoplay; fullscreen"></iframe>\n\n  <button id="menu-toggle" title="Menu UI">=</button>\n  <div id="quick-menu">\n    <button id="act-rotate">↻ Xoay UI (0°/90°/180°/270°)</button>\n    <button id="act-hide">👁 Ẩn / Hiện UI</button>\n    <button id="act-reset">↺ Reset vị trí UI</button>\n  </div>\n\n  <div id="pip-ui" aria-label="INFERNO PIP V5">\n    <div class="pip-top-tag">INFERNO PIP V5</div>\n    <div class="pip-bar-line"></div>\n    <div class="pip-header">\n      <span class="pip-mode">HU</span>\n      <span class="pip-session" id="pip-session">#---</span>\n    </div>\n    <div class="pip-pick" id="pip-pick">---</div>\n    <div class="pip-rate-head">\n      <span>TỈ LỆ THẮNG</span>\n      <span id="pip-rate">--%</span>\n    </div>\n    <div class="pip-track">\n      <div class="pip-fill" id="pip-fill"></div>\n    </div>\n    <div class="pip-status" id="pip-status">STATUS: CONNECTING</div>\n  </div>\n\n  <script>\n    (() => {\n      const API_URL = "https://xinchaonam2027-loce79.adamzeus28.workers.dev/predict/hu?token=ZEUSS_J7kKLqf5KuM8vUTb9uEh";\n\n      const menuToggle = document.getElementById("menu-toggle");\n      const quickMenu = document.getElementById("quick-menu");\n      const pipUi = document.getElementById("pip-ui");\n\n      const elSession = document.getElementById("pip-session");\n      const elPick = document.getElementById("pip-pick");\n      const elRate = document.getElementById("pip-rate");\n      const elFill = document.getElementById("pip-fill");\n      const elStatus = document.getElementById("pip-status");\n\n      let rotDeg = 0;\n      let isHidden = false;\n\n      function applyTransform() {\n        pipUi.style.transform = `rotate(${rotDeg}deg)`;\n      }\n\n      menuToggle.addEventListener("click", (e) => {\n        e.stopPropagation();\n        quickMenu.classList.toggle("open");\n      });\n      document.addEventListener("click", (e) => {\n        if (!quickMenu.contains(e.target) && e.target !== menuToggle) {\n          quickMenu.classList.remove("open");\n        }\n      });\n\n      document.getElementById("act-rotate").addEventListener("click", () => {\n        rotDeg = (rotDeg + 90) % 360;\n        applyTransform();\n      });\n\n      document.getElementById("act-hide").addEventListener("click", (e) => {\n        isHidden = !isHidden;\n        pipUi.classList.toggle("hidden", isHidden);\n        e.target.textContent = isHidden ? "👁 Hiện UI" : "👁 Ẩn / Hiện UI";\n      });\n\n      document.getElementById("act-reset").addEventListener("click", () => {\n        rotDeg = 0;\n        pipUi.style.left = "auto";\n        pipUi.style.top = "48px";\n        pipUi.style.right = "14px";\n        applyTransform();\n      });\n\n      let dragging = false, dx = 0, dy = 0, activePointerId = null;\n\n      function startDrag(clientX, clientY) {\n        dragging = true;\n        const r = pipUi.getBoundingClientRect();\n        dx = clientX - r.left;\n        dy = clientY - r.top;\n        pipUi.style.left = `${r.left}px`;\n        pipUi.style.top = `${r.top}px`;\n        pipUi.style.right = "auto";\n      }\n\n      function moveDrag(clientX, clientY) {\n        if (!dragging) return;\n        const r = pipUi.getBoundingClientRect();\n        const maxX = window.innerWidth - r.width - 6;\n        const maxY = window.innerHeight - r.height - 6;\n        const nextLeft = Math.min(Math.max(6, clientX - dx), Math.max(6, maxX));\n        const nextTop = Math.min(Math.max(6, clientY - dy), Math.max(6, maxY));\n        pipUi.style.left = `${nextLeft}px`;\n        pipUi.style.top = `${nextTop}px`;\n      }\n\n      function endDrag() {\n        dragging = false;\n        activePointerId = null;\n      }\n\n      if (window.PointerEvent) {\n        pipUi.addEventListener("pointerdown", (e) => {\n          if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;\n          activePointerId = e.pointerId;\n          try { pipUi.setPointerCapture(e.pointerId); } catch (_) {}\n          startDrag(e.clientX, e.clientY);\n          e.preventDefault();\n        });\n        pipUi.addEventListener("pointermove", (e) => {\n          if (!dragging || e.pointerId !== activePointerId) return;\n          moveDrag(e.clientX, e.clientY);\n        });\n        pipUi.addEventListener("pointerup", endDrag);\n        pipUi.addEventListener("pointercancel", endDrag);\n      } else {\n        pipUi.addEventListener("mousedown", (e) => {\n          if (e.button !== 0) return;\n          startDrag(e.clientX, e.clientY);\n          e.preventDefault();\n        });\n        window.addEventListener("mousemove", (e) => moveDrag(e.clientX, e.clientY));\n        window.addEventListener("mouseup", endDrag);\n        pipUi.addEventListener("touchstart", (e) => {\n          const t = e.touches[0];\n          if (t) startDrag(t.clientX, t.clientY);\n        }, { passive: false });\n        window.addEventListener("touchmove", (e) => {\n          if (!dragging) return;\n          const t = e.touches[0];\n          if (t) {\n            e.preventDefault();\n            moveDrag(t.clientX, t.clientY);\n          }\n        }, { passive: false });\n        window.addEventListener("touchend", endDrag);\n      }\n\n      function pickVal(obj, keys, depth = 0) {\n        if (!obj || typeof obj !== "object" || depth > 4) return undefined;\n        for (const k of keys) {\n          if (obj[k] !== undefined && obj[k] !== null && obj[k] !== "") return obj[k];\n        }\n        for (const v of Object.values(obj)) {\n          if (v && typeof v === "object") {\n            const found = pickVal(v, keys, depth + 1);\n            if (found !== undefined) return found;\n          }\n        }\n        return undefined;\n      }\n\n      function nextSession(raw) {\n        if (raw === undefined || raw === null || raw === "---") return "---";\n        const s = String(raw).trim();\n        if (/^\\d+$/.test(s)) return (BigInt(s) + 1n).toString();\n        const m = s.match(/^(.*?)(\\d+)$/);\n        return m ? m[1] + (BigInt(m[2]) + 1n).toString() : s;\n      }\n\n      function parseApi(rawText) {\n        let data;\n        try { data = JSON.parse(rawText); } catch (_) {\n          const ms = rawText.match(/(?:phiên|session|round|issue)[#:\\s-]*([A-Za-z0-9_-]+)/i);\n          const mp = rawText.match(/\\b(tài|tai|xỉu|xiu)\\b/i);\n          const mc = rawText.match(/(\\d{1,3}(?:\\.\\d+)?)\\s*%/);\n          return {\n            phien: nextSession(ms ? ms[1] : "---"),\n            pick: mp ? (/tài|tai/i.test(mp[1]) ? "TÀI" : "XỈU") : "---",\n            rate: mc ? parseFloat(mc[1]) : null,\n          };\n        }\n\n        const nextS = pickVal(data, ["next_phien", "next_session", "next_round", "phien_tiep", "phien_sau"]);\n        const baseS = pickVal(data, ["phien", "session", "round", "issue", "id", "turn", "game_id"]);\n        const phien = nextS !== undefined ? String(nextS) : nextSession(baseS ?? "---");\n\n        const rawPick = String(pickVal(data, [\n          "du_doan", "dudoan", "prediction", "pick", "ket_qua", "ketqua", "result", "cmd", "chot"\n        ]) ?? "").toUpperCase();\n\n        let pick = "---";\n        if (rawPick.includes("TÀI") || rawPick.includes("TAI") || rawPick === "T") pick = "TÀI";\n        else if (rawPick.includes("XỈU") || rawPick.includes("XIU") || rawPick === "X") pick = "XỈU";\n        else if (rawPick) pick = rawPick;\n\n        let rate = pickVal(data, ["tin_cay", "tincay", "confidence", "accuracy", "rate", "percent", "ty_le"]);\n        if (typeof rate === "number" && rate > 0 && rate <= 1) rate = rate * 100;\n        const numRate = rate !== undefined ? parseFloat(String(rate).replace(/%$/, "")) : null;\n\n        return { phien, pick, rate: Number.isFinite(numRate) ? numRate : null };\n      }\n\n      let busy = false;\n      async function poll() {\n        if (busy) return;\n        busy = true;\n        try {\n          const sep = API_URL.includes("?") ? "&" : "?";\n          const res = await fetch(`${API_URL}${sep}_t=${Date.now()}`, { cache: "no-store", mode: "cors" });\n          if (!res.ok) throw new Error(`HTTP ${res.status}`);\n          const { phien, pick, rate } = parseApi(await res.text());\n\n          elSession.textContent = `#${phien}`;\n          elPick.textContent = pick;\n          pipUi.classList.toggle("is-xiu", pick === "XỈU");\n\n          if (rate !== null) {\n            const clamped = Math.max(0, Math.min(100, rate));\n            elRate.textContent = `${clamped.toFixed(1)}%`;\n            elFill.style.width = `${clamped}%`;\n          } else {\n            elRate.textContent = "--%";\n            elFill.style.width = "0%";\n          }\n          elStatus.textContent = "STATUS: ACTIVE";\n        } catch (err) {\n          elStatus.textContent = `STATUS: ${err.message.toUpperCase()}`;\n        } finally {\n          busy = false;\n        }\n      }\n\n      poll();\n      setInterval(poll, 4000);\n    })();\n  </script>\n</body>\n</html>';
+function buildPipUIHtml(mode) { return mode === 'hu' ? PIP_UI_HU : PIP_UI_MD5; }
 function adminHtml() {
   return `<!DOCTYPE html>
 <html lang="vi"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ZEUSS LC79 · Admin Gate</title>
@@ -1303,9 +1446,7 @@ async function handlePredict(tbl, env, ctx, force) {
   if (n < 10) return json({ success: false, error: 'du lieu qua it (<10 phien)', table: tbl.id, n }, 503);
 
   const predictor = getPredictor(tbl.id);
-  const pred = tbl.id === 'md5'
-    ? predictor.getPrediction(recordsSorted, mem.doiSoat)
-    : predictor.getPrediction(recordsSorted);
+  const pred = predictor.getPrediction(recordsSorted);
   if (!pred) return json({ success: false, error: 'khong the du doan', table: tbl.id }, 503);
 
   const pickTx = pred.prediction === 'tài' ? 'T' : 'X';
@@ -1326,7 +1467,7 @@ async function handlePredict(tbl, env, ctx, force) {
   return json({
     success: true,
     table: tbl.id, table_name: tbl.name,
-    algo: tbl.id === 'md5' ? 'tt-minh-10g2-md5' : 'dual-ai-v11-hu',
+    algo: tbl.id === 'md5' ? 'dual-ai-lc79-md5' : 'dual-ai-lc79-hu',
     offline_mode: mem.offlineMode,
     latency_ms: mem.lastLatencyMs,
     phien_next: nextPhien,
@@ -1408,9 +1549,9 @@ export default {
     if (pathname === '/') {
       return json({ ok: true, owner: '@cskhzeuss9', services: ['md5', 'hu'], message: 'Vui lòng xác minh token để truy cập!' });
     }
-    if (pathname === '/ui/md5') return html(buildUIHtml(TABLES.md5, false));
-    if (pathname === '/ui/hu')  return html(buildUIHtml(TABLES.hu, false));
-    if (pathname === '/ui/vinhvien') return html(buildUIHtml(TABLES.md5, true));
+    if (pathname === '/ui/md5') return html(buildPipUIHtml('md5'));
+    if (pathname === '/ui/hu')  return html(buildPipUIHtml('hu'));
+    if (pathname === '/ui/vinhvien') return html(buildPipUIHtml('md5'));
 
     const force = url.searchParams.get('force') === '1';
     if (pathname === '/predict/md5') return handlePredict(TABLES.md5, env, ctx, force);
@@ -1438,13 +1579,13 @@ export default {
 
     if (pathname === '/health') {
       return json({
-        status: 'ok', algo: 'dual-ai-v11+tt-minh-10g2',
+        status: 'ok', algo: 'dual-ai-lc79-both',
         md5: {
           history: memByTable.md5.history.length,
           offline_mode: memByTable.md5.offlineMode,
           latency_ms: memByTable.md5.lastLatencyMs,
           err: memByTable.md5.lastErr,
-          algo: 'tt-minh-10g2-md5',
+          algo: 'dual-ai-lc79-md5',
           reverse_mode: predictorStore.md5 ? predictorStore.md5.selfLearning.reverseMode : false,
           win_streak: predictorStore.md5 ? predictorStore.md5.selfLearning.winStreak : 0,
           loss_streak: predictorStore.md5 ? predictorStore.md5.selfLearning.lossStreak : 0,
@@ -1454,7 +1595,7 @@ export default {
           offline_mode: memByTable.hu.offlineMode,
           latency_ms: memByTable.hu.lastLatencyMs,
           err: memByTable.hu.lastErr,
-          algo: 'dual-ai-v11-hu',
+          algo: 'dual-ai-lc79-hu',
           reverse_mode: predictorStore.hu ? predictorStore.hu.selfLearning.reverseMode : false,
           win_streak: predictorStore.hu ? predictorStore.hu.selfLearning.winStreak : 0,
           loss_streak: predictorStore.hu ? predictorStore.hu.selfLearning.lossStreak : 0,
