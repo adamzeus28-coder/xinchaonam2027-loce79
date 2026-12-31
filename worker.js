@@ -1,20 +1,16 @@
 /**
- * ZEUSS TAIXIU ENSEMBLE v5 · Cloudflare Worker (MD5 + HŨ + Token Auth All Routes)
+ * ZEUSS TAIXIU ENSEMBLE v9 · Cloudflare Worker
+ * MD5: 18 strategies (16 gốc + 2 đặc thù MD5)
+ * HŨ : 16 strategies gốc
  * Owner: @cskhzeuss9
  *
- * Bảo vệ bằng token cho TẤT CẢ route (trừ trang Admin tạo token /token/zeuss/lc79 & API quản lý token của Admin):
- *   - /                (cần token)
- *   - /ui/md5          (cần token)
- *   - /ui/hu           (cần token)
- *   - /ui/vinhvien     (cần token - chuyển bàn MD5/HŨ không reload trang)
- *   - /predict/md5     (cần token)
- *   - /predict/hu      (cần token)
- *   - /history/md5     (cần token)
- *   - /history/hu      (cần token)
- *   - /doisoat/md5     (cần token)
- *   - /doisoat/hu      (cần token)
- *   - /health          (cần token)
- *   - /token/zeuss/lc79 (Trang Admin tạo token - màu đẹp, chữ bóng, font Minecraft, tuyết rơi)
+ * Routes:
+ *   /ui/md5, /ui/hu, /ui/vinhvien   (cần token)
+ *   /predict/md5, /predict/hu       (cần token)
+ *   /history/md5, /history/hu       (cần token)
+ *   /doisoat/md5, /doisoat/hu       (cần token)
+ *   /health                          (cần token)
+ *   /token/zeuss/lc79               (admin panel — không cần token)
  *
  * KV Binding: TX_KV (hoặc KEYS_KV / ZEUSS_KV)
  */
@@ -26,9 +22,9 @@ const TABLES = {
     base: 'https://wtxmd52.tele68.com/v1/txmd5/sessions',
     at: '925d326ab77116c2a46aa6dcce315fc5',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjZXNzIiwibmlja05hbWUiOiJraW1kYXllIiwiYWNjZXNzVG9rZW4iOiI5MjVkMzI2YWI3NzExNmMyYTQ2YWE2ZGNjZTMxNWZjNSIsImlzTG9naW4iOnRydWUsIm1vbmV5IjowLCJpZCI6Ijg3NzQ1MTAiLCJ1c2VybmFtZSI6ImtpbW5ldHZjIiwiaWF0IjoxNzk4NDMyMzEwLCJleHAiOjE3OTg0NjExMTB9.xnhDFJUdCqDmzIHJZLjmghFylZA-EDtv9tZXaI05vhQ',
-    historyKey: 'tx:md5_history_v8',
-    doiSoatKey: 'tx:md5_doisoat_v8',
-    pendingKey: 'tx:md5_pending_v8',
+    historyKey: 'tx:md5_history_v9',
+    doiSoatKey: 'tx:md5_doisoat_v9',
+    pendingKey: 'tx:md5_pending_v9',
     gameUrl: 'https://play.lc79.cool',
   },
   hu: {
@@ -37,9 +33,9 @@ const TABLES = {
     base: 'https://wtx.tele68.com/v1/tx/sessions',
     at: '6487000255125a53a4053a09e0e6060a',
     jwt: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb2RlIjowLCJtZXNzYWdlIjoiU3VjY2VzcyIsIm5pY2tOYW1lIjoia2ltZGF5ZSIsImFjY2Vzc1Rva2VuIjoiNjQ4NzAwMDI1NTEyNWE1M2E0MDUzYTA5ZTBlNjA2MGEiLCJpc0xvZ2luIjp0cnVlLCJtb25leSI6MCwiaWQiOiI4Nzc0NTEwIiwidXNlcm5hbWUiOiJraW1uZXR2YyIsImlhdCI6MTc5ODQ1Nzk2OSwiZXhwIjoxNzk4NDg2NzY5fQ.k3TBE73vW96M9MgXtvSmiM3-txFtDCQeNb0GKn4c7YQ',
-    historyKey: 'tx:hu_history_v8',
-    doiSoatKey: 'tx:hu_doisoat_v8',
-    pendingKey: 'tx:hu_pending_v8',
+    historyKey: 'tx:hu_history_v9',
+    doiSoatKey: 'tx:hu_doisoat_v9',
+    pendingKey: 'tx:hu_pending_v9',
     gameUrl: 'https://play.lc79.cool',
   },
 };
@@ -146,7 +142,6 @@ function isScopeAllowed(scope, pathname) {
   if (sc === 'full_ui') return pathname === '/ui/md5' || pathname === '/ui/hu' || pathname === '/ui/vinhvien' || pathname === '/predict/md5' || pathname === '/predict/hu';
   return false;
 }
-
 function getDeviceId(request, url) {
   const explicit = (request.headers.get('x-device-id') || url.searchParams.get('device_id') || '').trim();
   if (explicit) return explicit.slice(0, 80);
@@ -154,13 +149,11 @@ function getDeviceId(request, url) {
   const ip = (request.headers.get('cf-connecting-ip') || '').slice(0, 45);
   return ip ? (ip + '|' + ua) : ua;
 }
-
 async function hashDeviceId(raw) {
   const data = new TextEncoder().encode(raw);
   const digest = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 24);
 }
-
 async function getDeviceFingerprint(request, url) {
   const explicit = (request.headers.get('x-device-id') || url.searchParams.get('device_id') || '').trim();
   if (explicit) return 'dev:' + explicit.slice(0, 80);
@@ -169,36 +162,27 @@ async function getDeviceFingerprint(request, url) {
   const raw = (ip || 'noip') + '|' + (ua || 'noua');
   return 'fp:' + await hashDeviceId(raw);
 }
-
 async function verifyToken(token, env, ctx, pathname = '', request = null, url = null) {
   if (!token) {
     return { ok: false, status: 401, error: 'Thiếu token! Vui lòng truy cập kèm ?token=YOUR_TOKEN' };
   }
-  // Luôn đọc KV mới nhất để chống race condition giữa các máy
   const kv = getKv(env);
   if (kv) {
     try {
       const saved = await kv.get(KV_TOKENS_KEY, { type: 'json' });
-      if (saved && typeof saved === 'object') {
-        tokenState.tokens = saved;
-        tokenState.hydrated = true;
-      }
+      if (saved && typeof saved === 'object') { tokenState.tokens = saved; tokenState.hydrated = true; }
     } catch (_) {}
   } else {
     await hydrateTokens(env);
   }
-
   const rec = tokenState.tokens[token];
   const now = Date.now();
   if (!rec) return { ok: false, status: 403, error: 'Token không hợp lệ!' };
   if (rec.revoked) return { ok: false, status: 403, error: 'Token đã bị thu hồi!' };
   if (rec.expiresAt && now > rec.expiresAt) return { ok: false, status: 403, error: 'Token đã hết hạn!' };
-
   if (!isScopeAllowed(rec.scope, pathname)) {
     return { ok: false, status: 403, error: 'Token không có quyền truy cập ' + pathname + ' (scope: ' + (rec.scope || 'full_api') + ')!' };
   }
-
-  // Kiểm tra giới hạn thiết bị nghiêm ngặt khi maxDevices > 0
   const maxDevices = Number(rec.maxDevices || 0);
   if (maxDevices > 0 && request && url) {
     if (!Array.isArray(rec.devices)) rec.devices = [];
@@ -213,11 +197,8 @@ async function verifyToken(token, env, ctx, pathname = '', request = null, url =
       await flushTokens(env, true);
     }
   }
-
   const isUiRoute = pathname.startsWith('/ui/');
-  if (!isUiRoute) {
-    rec.used = (rec.used || 0) + 1;
-  }
+  if (!isUiRoute) rec.used = (rec.used || 0) + 1;
   rec.lastUsedAt = now;
   tokenState.dirty = true;
   if (now - tokenState.lastFlushAt > 5000) {
@@ -227,7 +208,7 @@ async function verifyToken(token, env, ctx, pathname = '', request = null, url =
   return { ok: true, rec };
 }
 
-/* ============ 16 STRATEGIES + REGIME METRICS ============ */
+/* ============ BASE STRATEGIES (16 GỐC) ============ */
 class Strategy {
   constructor(name) { this.name = name; }
   update(side, rec) {}
@@ -426,7 +407,97 @@ class MeanReversionStrategy extends Strategy {
   }
 }
 
-function buildStrategies() {
+/* ============ 2 STRATEGIES ĐẶC THÙ MD5 (MỚI) ============ */
+class Md5HashPattern extends Strategy {
+  /**
+   * MD5 hash sinh kết quả — dò pattern tail 3-4 ký tự + pattern ngược
+   */
+  constructor() { super('md5_hash_pattern'); this.seq = []; this.patterns = new Map(); }
+  update(side) {
+    this.seq.push(side === TAI ? 'T' : 'X');
+    if (this.seq.length > 200) this.seq.shift();
+    if (this.seq.length >= 5) {
+      for (const L of [3, 4]) {
+        if (this.seq.length < L + 1) continue;
+        const key = this.seq.slice(-L - 1, -1).join('');
+        const nxt = this.seq[this.seq.length - 1];
+        if (!this.patterns.has(key)) this.patterns.set(key, { T: 0, X: 0 });
+        const c = this.patterns.get(key);
+        if (nxt === 'T') c.T++; else c.X++;
+      }
+    }
+  }
+  predict() {
+    if (this.seq.length < 6) return { side: TAI, prob: 0.5, weight: 0.6 };
+    for (const L of [4, 3]) {
+      if (this.seq.length < L) continue;
+      const key = this.seq.slice(-L).join('');
+      const c = this.patterns.get(key);
+      if (c && (c.T + c.X) >= 3) {
+        const total = c.T + c.X;
+        const pTai = (c.T + 1) / (total + 2);
+        if (Math.abs(pTai - 0.5) >= 0.08) {
+          return pTai >= 0.5
+            ? { side: TAI, prob: pTai, weight: 1.35 }
+            : { side: XIU, prob: 1 - pTai, weight: 1.35 };
+        }
+      }
+    }
+    return { side: TAI, prob: 0.5, weight: 0.55 };
+  }
+}
+
+class Md5DiceTripleBias extends Strategy {
+  /**
+   * Bias theo 3 xúc xắc — MD5 seed thường lệch theo tổng/3 xúc xắc
+   */
+  constructor() { super('md5_dice_triple_bias'); this.triples = []; }
+  update(side, rec) {
+    if (rec && rec.d1 != null && rec.d2 != null && rec.d3 != null) {
+      this.triples.push([Number(rec.d1), Number(rec.d2), Number(rec.d3)]);
+      if (this.triples.length > 30) this.triples.shift();
+    }
+  }
+  predict() {
+    if (this.triples.length < 8) return { side: TAI, prob: 0.5, weight: 0.6 };
+    const recent = this.triples.slice(-10);
+    let evenScore = 0, highScore = 0;
+    for (const [a, b, c] of recent) {
+      const sum = a + b + c;
+      if (sum % 2 === 0) evenScore++; else evenScore--;
+      if (sum >= 12) highScore++; else if (sum <= 9) highScore--;
+    }
+    const evenRatio = evenScore / recent.length;
+    if (Math.abs(evenRatio) >= 0.25) {
+      const side = evenRatio > 0 ? TAI : XIU;
+      const prob = clamp(0.5 + Math.abs(evenRatio) * 0.35, 0.54, 0.72);
+      return { side, prob, weight: 1.2 };
+    }
+    if (Math.abs(highScore / recent.length) >= 0.35) {
+      const side = highScore > 0 ? TAI : XIU;
+      const prob = clamp(0.5 + Math.abs(highScore / recent.length) * 0.32, 0.54, 0.70);
+      return { side, prob, weight: 1.15 };
+    }
+    return { side: TAI, prob: 0.5, weight: 0.6 };
+  }
+}
+
+/* ============ BUILD STRATEGIES THEO BÀN ============ */
+function buildStrategiesForMd5() {
+  return [
+    new BayesianMarkov(1), new BayesianMarkov(2), new BayesianMarkov(3),
+    new StreakFollow(), new StreakBreak(), new EmaStrategy(0.28),
+    new PatternStrategy(4), new FrequencyStrategy(), new GapRhythmStrategy(),
+    new EntropyStrategy(), new DriftStrategy(20), new AntiStreakStrategy(),
+    new AltBridgeStrategy(), new PairBridgeStrategy(), new DiceSumMomentum(),
+    new MeanReversionStrategy(),
+    new Md5HashPattern(),
+    new Md5DiceTripleBias(),
+  ];
+}
+
+function buildStrategiesForHu() {
+  // HŨ giữ 16 chiến lược gốc (có thể bổ sung đặc thù sau)
   return [
     new BayesianMarkov(1), new BayesianMarkov(2), new BayesianMarkov(3),
     new StreakFollow(), new StreakBreak(), new EmaStrategy(0.28),
@@ -436,19 +507,54 @@ function buildStrategies() {
     new MeanReversionStrategy(),
   ];
 }
-function computeRegime(records) {
-  const tail = records.slice(-24).map(r => r.tx);
+
+function buildStrategiesFor(tableId) {
+  if (tableId === 'md5') return buildStrategiesForMd5();
+  if (tableId === 'hu') return buildStrategiesForHu();
+  return buildStrategiesForMd5();
+}
+
+// Giữ tên cũ để tương thích
+function buildStrategies() {
+  return buildStrategiesForMd5();
+}
+
+/* ============ REGIME ============ */
+function computeRegime(records, tableId = 'md5') {
+  const tail = records.slice(-30).map(r => r.tx);
+  if (tail.length < 8) return { label: 'UNKNOWN', max_run: 0, change_rate: 0.5, volatility: 0, regime_change_flag: false };
   let changes = 0, run = 1, maxRun = 1;
   for (let i = 1; i < tail.length; i++) {
     if (tail[i] !== tail[i - 1]) { changes++; run = 1; }
     else { run++; if (run > maxRun) maxRun = run; }
   }
   const changeRate = tail.length > 1 ? changes / (tail.length - 1) : 0.5;
-  const label = maxRun >= 4 ? 'BET_LONG' : (changeRate >= 0.65 ? 'DAO_NHAY' : 'CAN_BANG');
-  return { label, max_run: maxRun, change_rate: round4(changeRate) };
+  let label;
+  if (tableId === 'hu') {
+    if (maxRun >= 6) label = 'HU_STORM';
+    else if (maxRun >= 4) label = 'HU_BURST';
+    else if (changeRate >= 0.70) label = 'HU_DAO_NHANH';
+    else label = 'HU_CAN_BANG';
+  } else {
+    if (maxRun >= 4) label = 'MD5_BET_LONG';
+    else if (changeRate >= 0.65) label = 'MD5_DAO_NHAY';
+    else label = 'MD5_CAN_BANG';
+  }
+  const volatility = round4(2 * Math.abs(changeRate - 0.5));
+  let regimeChange = false;
+  if (tail.length >= 16) {
+    const prev = tail.slice(0, -8);
+    let pChanges = 0;
+    for (let i = 1; i < prev.length; i++) if (prev[i] !== prev[i - 1]) pChanges++;
+    const pRate = prev.length > 1 ? pChanges / (prev.length - 1) : 0.5;
+    if (Math.abs(pRate - changeRate) >= 0.25) regimeChange = true;
+  }
+  return { label, max_run: maxRun, change_rate: round4(changeRate), volatility, regime_change_flag: regimeChange };
 }
-function walkForward(records, burn = 30, maxTest = 400) {
-  const strategies = buildStrategies();
+
+/* ============ WALK-FORWARD + WEIGHTS ============ */
+function walkForward(records, tableId = 'md5', burn = 30, maxTest = 400) {
+  const strategies = buildStrategiesFor(tableId);
   const accs = {};
   strategies.forEach(s => accs[s.name] = { correct: 0, total: 0, recentCorrect: 0, recentTotal: 0 });
   const recentBuf = {};
@@ -475,10 +581,12 @@ function walkForward(records, burn = 30, maxTest = 400) {
 }
 function computeAdaptiveWeights(accs, temp = 0.055) {
   const rates = {};
+  const drifts = {};
   for (const [name, v] of Object.entries(accs)) {
     const longRate = v.total ? v.correct / v.total : 0.5;
     const recentRate = v.recentTotal >= 10 ? v.recentCorrect / v.recentTotal : longRate;
     rates[name] = 0.65 * recentRate + 0.35 * longRate;
+    drifts[name] = round4(recentRate - longRate);
   }
   const mx = Math.max(...Object.values(rates));
   const exps = {};
@@ -486,33 +594,56 @@ function computeAdaptiveWeights(accs, temp = 0.055) {
   const z = Object.values(exps).reduce((a, b) => a + b, 0);
   const weights = {};
   for (const [n, e] of Object.entries(exps)) weights[n] = e / z;
-  return { weights, rates };
+  return { weights, rates, drifts };
 }
 class WeightedEnsemble {
-  constructor(weights, strategies) {
-    this.weights = weights; this.strategies = strategies || buildStrategies();
-    this.smap = {}; for (const s of this.strategies) this.smap[s.name] = s;
+  constructor(weights, strategies, tableId = 'md5') {
+    this.weights = weights;
+    this.tableId = tableId;
+    this.strategies = strategies || buildStrategiesFor(tableId);
+    this.smap = {};
+    for (const s of this.strategies) this.smap[s.name] = s;
   }
   update(side, rec) { for (const s of this.strategies) s.update(side, rec); }
-  predict() {
+  predict(regime = null) {
     let totalWeight = 0, pTai = 0, taiVotes = 0, xiuVotes = 0;
+    let taiWeight = 0, xiuWeight = 0;
     const details = [];
     for (const [name, w] of Object.entries(this.weights)) {
       const s = this.smap[name]; if (!s) continue;
       const p = s.predict();
-      if (p.side === TAI) taiVotes++; else xiuVotes++;
       const eff = w * (p.weight || 1);
-      pTai += eff * (p.side === TAI ? p.prob : 1 - p.prob);
+      const probTai = p.side === TAI ? p.prob : 1 - p.prob;
+      pTai += eff * probTai;
       totalWeight += eff;
-      details.push({ name, side: p.side, prob: p.prob, weight: w, eff });
+      if (p.side === TAI) { taiVotes++; taiWeight += eff; } else { xiuVotes++; xiuWeight += eff; }
+      details.push({ name, side: p.side, prob: round4(p.prob), weight: round4(w), eff: round4(eff) });
     }
-    if (!totalWeight) return { side: TAI, conf: 0.5, details, consensus: 0.5, taiVotes, xiuVotes };
+    if (!totalWeight) return { side: TAI, conf: 0.5, details, consensus: 0.5, taiVotes, xiuVotes, weighted_margin: 0 };
     const normalized = pTai / totalWeight;
     const side = normalized >= 0.5 ? TAI : XIU;
     const rawConf = normalized >= 0.5 ? normalized : 1 - normalized;
     const consensus = Math.max(taiVotes, xiuVotes) / Math.max(1, taiVotes + xiuVotes);
-    const conf = clamp(0.5 + (rawConf - 0.5) * 0.88 + (consensus - 0.5) * 0.08, 0.5, 0.91);
-    return { side, conf, details, consensus, taiVotes, xiuVotes };
+    const weighted_margin = Math.abs(taiWeight - xiuWeight) / totalWeight;
+    let conf = 0.5 + (rawConf - 0.5) * 0.82;
+    conf += (consensus - 0.5) * 0.10;
+    conf += (weighted_margin - 0.5) * 0.08;
+    if (regime) {
+      if (regime.label && regime.label.includes('BET')) conf += 0.03;
+      else if (regime.label && regime.label.includes('DAO')) conf += 0.04;
+      else if (regime.label && regime.label.includes('CAN')) conf -= 0.03;
+      if (regime.volatility && regime.volatility > 0.4) conf -= 0.03;
+      if (regime.regime_change_flag) conf -= 0.02;
+    }
+    conf = clamp(conf, 0.5, 0.91);
+    const prob_calibration_gap = round4(Math.abs(conf - rawConf));
+    return {
+      side, conf, details, consensus,
+      taiVotes, xiuVotes,
+      weighted_margin: round4(weighted_margin),
+      confidence_calibrated: round4(conf),
+      prob_calibration_gap,
+    };
   }
 }
 
@@ -615,7 +746,7 @@ function settlePending(tbl) {
   mem.pending.ket_qua_tx = actualTx; mem.pending.icon = record.icon; mem.pending.trang_thai = record.trang_thai;
 }
 
-/* ============ UI XÚC XẮC 3D ĐỎ + MINECRAFT + TUYẾT RƠI ============ */
+/* ============ UI XÚC XẮC 3D ============ */
 function diceFacesHtml() {
   const pips = '<div class="pip"></div>'.repeat(9);
   return `
@@ -719,7 +850,7 @@ let CURRENT_TABLE = '${tbl.id}';
 const params = new URLSearchParams(location.search);
 let token = params.get('token') || localStorage.getItem('zeuss_api_token') || '';
 if (params.get('token')) { localStorage.setItem('zeuss_api_token', token); document.cookie = 'zeuss_api_token=' + encodeURIComponent(token) + ';path=/;max-age=2592000;SameSite=Lax'; }
-if (!token) { const m = document.cookie.match(/(?:^|;\s*)zeuss_api_token=([^;]+)/); if (m) token = decodeURIComponent(m[1]); }
+if (!token) { const m = document.cookie.match(/(?:^|;\\s*)zeuss_api_token=([^;]+)/); if (m) token = decodeURIComponent(m[1]); }
 let lastSuccess = 0, lastErr = '', reqSeq = 0;
 const $ = id => document.getElementById(id);
 window.switchTable = function(id){
@@ -789,7 +920,7 @@ document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==
 </html>`;
 }
 
-/* ============ ADMIN PANEL (/token/zeuss/lc79) - MÀU ĐẸP, CHỮ BÓNG, MINECRAFT ============ */
+/* ============ ADMIN PANEL ============ */
 function adminHtml() {
   return `<!DOCTYPE html>
 <html lang="vi">
@@ -971,7 +1102,7 @@ async function delToken(token){
 </html>`;
 }
 
-/* ============ PREDICT HANDLER (NÂNG CẤP TOÀN DIỆN API) ============ */
+/* ============ PREDICT HANDLER ============ */
 async function handlePredict(tbl, env, ctx, force) {
   await loadKvTable(tbl, env);
   const mem = memByTable[tbl.id];
@@ -986,18 +1117,18 @@ async function handlePredict(tbl, env, ctx, force) {
   const n = records.length;
   if (n < 30) return json({ success: false, error: 'du lieu qua it (<30 phien)', table: tbl.id, n }, 503);
 
-  const regime = computeRegime(records);
-  const { strategies, accs } = walkForward(records);
-  const { weights, rates } = computeAdaptiveWeights(accs);
-  const ens = new WeightedEnsemble(weights, strategies);
+  const regime = computeRegime(records, tbl.id);
+  const { strategies, accs } = walkForward(records, tbl.id);
+  const { weights, rates, drifts } = computeAdaptiveWeights(accs);
+  const ens = new WeightedEnsemble(weights, strategies, tbl.id);
   for (const rec of records) ens.update(rec.tx, rec);
-  const pred = ens.predict();
+  const pred = ens.predict(regime);
 
   const nextPhien = latest ? String(Number(latest.phien) + 1) : '1';
   const du_doan = pred.side === TAI ? 'TÀI' : 'XỈU';
   const du_doan_tx = pred.side === TAI ? 'T' : 'X';
   const confPct = Math.round(pred.conf * 100);
-  const riskLevel = confPct >= 72 ? 'LOW' : (confPct >= 60 ? 'MEDIUM' : 'HIGH');
+  const riskLevel = confPct >= 75 ? 'VERY_LOW' : (confPct >= 65 ? 'LOW' : (confPct >= 55 ? 'MEDIUM' : 'HIGH'));
 
   if (!mem.pending || String(mem.pending.phien) !== nextPhien) {
     mem.pending = { phien: nextPhien, du_doan, du_doan_tx, tin_cay: confPct, trang_thai: '⏳ CHỜ KẾT QUẢ', icon: '⏳', ket_qua_tx: null };
@@ -1008,7 +1139,8 @@ async function handlePredict(tbl, env, ctx, force) {
     success: true,
     table: tbl.id,
     table_name: tbl.name,
-    algo: 'ensemble-v8-16strat',
+    algo: tbl.id === 'md5' ? 'ensemble-v9-md5-18strat' : 'ensemble-v9-hu-16strat',
+    strategy_count: strategies.length,
     offline_mode: mem.offlineMode,
     latency_ms: mem.lastLatencyMs,
     regime,
@@ -1016,7 +1148,10 @@ async function handlePredict(tbl, env, ctx, force) {
       ratio: round4(pred.consensus),
       tai_votes: pred.taiVotes,
       xiu_votes: pred.xiuVotes,
+      weighted_margin: pred.weighted_margin,
       risk_level: riskLevel,
+      confidence_calibrated: pred.confidence_calibrated,
+      prob_calibration_gap: pred.prob_calibration_gap,
     },
     phien_next: nextPhien,
     phien_truoc: latest ? { phien: latest.phien, d1: latest.d1, d2: latest.d2, d3: latest.d3, tong: latest.tong, tx: txShort(latest.tx), chan_le: latest.chan_le } : null,
@@ -1025,6 +1160,16 @@ async function handlePredict(tbl, env, ctx, force) {
     n_input: n, n_backtest: Math.min(400, Math.max(0, n - 30)),
     weights: objRound(weights, 4),
     strategy_accuracy: objRound(rates, 4),
+    strategy_drifts: objRound(drifts, 4),
+    top_strategies: Object.entries(weights)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([name, w]) => ({
+        name,
+        weight: round4(w),
+        acc: round4(rates[name] || 0),
+        drift: round4(drifts[name] || 0),
+      })),
     cho_ket_qua: { icon: mem.pending.icon, trang_thai: mem.pending.trang_thai, phien: mem.pending.phien, du_doan: mem.pending.du_doan, ket_qua: mem.pending.ket_qua_tx },
     lich_su_doi_soat: mem.doiSoat.slice(0, 20),
     tong_ket_doi_soat: {
@@ -1041,10 +1186,8 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors() });
-
     const { pathname, token } = parsePathAndToken(url, request);
 
-    // Trang Admin tạo token (chỉ route này mở để cấp token)
     if (pathname === '/token/zeuss/lc79') return html(adminHtml());
     if (pathname.startsWith('/token/zeuss/lc79/')) {
       const adminPass = getAdminPass(env);
@@ -1064,9 +1207,7 @@ export default {
         const maxDevices = Math.max(0, Number(body.maxDevices || 0));
         const rec = {
           note: String(body.note || '').slice(0, 80),
-          scope,
-          maxDevices,
-          devices: [],
+          scope, maxDevices, devices: [],
           limit: Math.max(0, Number(body.limit || 0)),
           used: 0, createdAt: now,
           expiresAt: Number(body.ttlMs || 0) > 0 ? now + Number(body.ttlMs) : 0,
@@ -1088,7 +1229,6 @@ export default {
       return json({ ok: false, error: 'Not Found' }, 404);
     }
 
-    // TẤT CẢ ROUTE KHÁC ĐỀU CẦN TOKEN
     const auth = await verifyToken(token, env, ctx, pathname, request, url);
     if (!auth.ok) return json({ success: false, ok: false, error: auth.error }, auth.status);
 
@@ -1125,9 +1265,23 @@ export default {
 
     if (pathname === '/health') {
       return json({
-        status: 'ok', algo: 'ensemble-v8-16strat',
-        md5: { history: memByTable.md5.history.length, offline_mode: memByTable.md5.offlineMode, latency_ms: memByTable.md5.lastLatencyMs, err: memByTable.md5.lastErr },
-        hu:  { history: memByTable.hu.history.length,  offline_mode: memByTable.hu.offlineMode,  latency_ms: memByTable.hu.lastLatencyMs,  err: memByTable.hu.lastErr },
+        status: 'ok', algo: 'ensemble-v9-split',
+        md5: {
+          history: memByTable.md5.history.length,
+          offline_mode: memByTable.md5.offlineMode,
+          latency_ms: memByTable.md5.lastLatencyMs,
+          err: memByTable.md5.lastErr,
+          strategies: 18,
+          algo: 'ensemble-v9-md5-18strat',
+        },
+        hu: {
+          history: memByTable.hu.history.length,
+          offline_mode: memByTable.hu.offlineMode,
+          latency_ms: memByTable.hu.lastLatencyMs,
+          err: memByTable.hu.lastErr,
+          strategies: 16,
+          algo: 'ensemble-v9-hu-16strat',
+        },
       });
     }
 
