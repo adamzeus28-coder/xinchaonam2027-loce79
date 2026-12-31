@@ -1,6 +1,7 @@
 /**
  * ZEUSS TAIXIU v11 · Cloudflare Worker
- * - Cả 2 bàn HŨ & MD5: DualAI (CheatDetector → DualAI [UltraDicePattern + LC79Hu/LC79MD5] → SelfLearning) [10g2 disabled]
+ * - Cả 2 bàn MD5 + HŨ dùng chung: CheatDetector → DualAI → SelfLearning
+ * - DualAI = UltraDicePattern (0.6) + LC79Hu/LC79MD5 (0.4)
  * - Owner: @cskhzeuss9
  */
 
@@ -46,34 +47,12 @@ function getKv(env) { return (env && (env.TX_KV || env.KEYS_KV || env.ZEUSS_KV))
 function getAdminPass(env) { return (env && (env.ADMIN_PASSWORD || env.ADMIN_KEY)) || 'memayngonlam@123'; }
 function txShort(tx) { return tx === TAI ? 'T' : (tx === XIU ? 'X' : ''); }
 function round4(n) { return Math.round(n * 10000) / 10000; }
+function objRound(obj, digits) { const out = {}; const f = Math.pow(10, digits); for (const [k, v] of Object.entries(obj)) out[k] = Math.round(v * f) / f; return out; }
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
 /* ============ TOKEN STORE (giữ nguyên) ============ */
-async function hydrateTokens(env, force = false) {
-  const kv = getKv(env);
-  if (kv) {
-    try {
-      const saved = await kv.get(KV_TOKENS_KEY, { type: 'json' });
-      if (saved && typeof saved === 'object') {
-        tokenState.tokens = Object.assign({}, saved, tokenState.dirty ? tokenState.tokens : {});
-      }
-    } catch (_) {}
-  }
-  tokenState.hydrated = true;
-}
-async function flushTokens(env, force = false) {
-  const kv = getKv(env);
-  if (!kv || (!force && !tokenState.dirty)) return false;
-  try {
-    await kv.put(KV_TOKENS_KEY, JSON.stringify(tokenState.tokens));
-    tokenState.dirty = false;
-    tokenState.lastFlushAt = Date.now();
-    return true;
-  } catch (e) {
-    console.error('flushTokens error:', e);
-    return false;
-  }
-}
+async function hydrateTokens(env) { if (tokenState.hydrated) return; const kv = getKv(env); if (kv) { try { const saved = await kv.get(KV_TOKENS_KEY, { type: 'json' }); if (saved && typeof saved === 'object') tokenState.tokens = saved; } catch (_) {} } tokenState.hydrated = true; }
+async function flushTokens(env, force = false) { const kv = getKv(env); if (!kv || (!force && !tokenState.dirty)) return; try { await kv.put(KV_TOKENS_KEY, JSON.stringify(tokenState.tokens)); tokenState.dirty = false; tokenState.lastFlushAt = Date.now(); } catch (_) {} }
 function genToken(prefix = 'ZEUSS_') { const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'; const buf = new Uint8Array(20); crypto.getRandomValues(buf); let out = prefix; for (let i = 0; i < buf.length; i++) out += chars[buf[i] % chars.length]; return out; }
 function parsePathAndToken(url, request) {
   let pathname = url.pathname.replace(/\/+$/, '') || '/'; let token = '';
@@ -106,9 +85,7 @@ async function verifyToken(token, env, ctx, pathname = '', request = null, url =
   const kv = getKv(env);
   if (kv) { try { const saved = await kv.get(KV_TOKENS_KEY, { type: 'json' }); if (saved && typeof saved === 'object') { tokenState.tokens = saved; tokenState.hydrated = true; } } catch (_) {} }
   else await hydrateTokens(env);
-  const cleanToken = String(token || '').trim();
-  const rec = tokenState.tokens[cleanToken] || tokenState.tokens[decodeURIComponent(cleanToken)] || null;
-  const now = Date.now();
+  const rec = tokenState.tokens[token]; const now = Date.now();
   if (!rec) return { ok: false, status: 403, error: 'Token không hợp lệ!' };
   if (rec.revoked) return { ok: false, status: 403, error: 'Token đã bị thu hồi!' };
   if (rec.expiresAt && now > rec.expiresAt) return { ok: false, status: 403, error: 'Token đã hết hạn!' };
@@ -129,29 +106,68 @@ async function verifyToken(token, env, ctx, pathname = '', request = null, url =
 }
 
 /* =========================================================================
-   THUẬT TOÁN BÀN HŨ (GIỮ NGUYÊN): CHEAT DETECTOR + DUAL AI (ULTRA + LC79Hu) + SELF LEARNING
+   THUẬT TOÁN MỚI: CHEAT DETECTOR + ULTRA DICE PATTERN + LC79 + DUAL AI + SELF LEARNING
    ========================================================================= */
+
+/* ============ 1. CHEAT DETECTOR ============ */
 class CheatDetector {
-  constructor() { this.cheatProbability = 0; this.advice = 'normal'; }
+  constructor() {
+    this.cheatProbability = 0;
+    this.advice = 'normal';
+  }
+
+  /**
+   * Phát hiện "cầu bịp" bằng cách phân tích:
+   * - Tần suất bất thường (z-score)
+   * - Độ dài streak bất thường
+   * - Mẫu lặp đáng ngờ (2-2, 1-1 kéo dài)
+   * - Đảo chiều đột ngột
+   */
   detectAnomaly(history) {
-    if (!history || history.length < 10) { this.cheatProbability = 0; this.advice = 'normal'; return false; }
+    if (!history || history.length < 10) {
+      this.cheatProbability = 0;
+      this.advice = 'normal';
+      return false;
+    }
     const seq = history.map(r => r.tx === TAI ? 'T' : 'X');
     const n = seq.length;
+
+    // 1. Z-score frequency
     const tCount = seq.filter(c => c === 'T').length;
-    const zFreq = Math.abs(tCount / n - 0.5) / Math.sqrt(0.25 / n);
+    const freqT = tCount / n;
+    const zFreq = Math.abs(freqT - 0.5) / Math.sqrt(0.25 / n);
+
+    // 2. Streak bất thường: streak hiện tại >= 6 hoặc max >= 8
     const last = seq[n - 1];
     let curStreak = 1;
     for (let i = n - 2; i >= 0 && seq[i] === last; i--) curStreak++;
+
     let maxStreak = 0, run = 1;
-    for (let i = 1; i < n; i++) { if (seq[i] === seq[i - 1]) run++; else { if (run > maxStreak) maxStreak = run; run = 1; } }
+    for (let i = 1; i < n; i++) {
+      if (seq[i] === seq[i - 1]) run++;
+      else { if (run > maxStreak) maxStreak = run; run = 1; }
+    }
     if (run > maxStreak) maxStreak = run;
+
+    // 3. Alternation kéo dài (1-1 quá lâu)
     let altLen = 1;
     for (let i = n - 1; i >= 1; i--) { if (seq[i] !== seq[i - 1]) altLen++; else break; }
+
+    // 4. Đảo chiều đột ngột sau streak dài
     const suddenFlip = curStreak <= 2 && maxStreak >= 6 && n >= 15;
-    const recent4Pat = seq.slice(-4).join('');
+
+    // 5. Độ ổn định của mẫu 4 phiên gần nhất
+    const recent4 = seq.slice(-4);
     const patterns = new Map();
-    for (let i = 0; i + 4 <= n; i++) { const p = seq.slice(i, i + 4).join(''); patterns.set(p, (patterns.get(p) || 0) + 1); }
-    const patternOverRepeat = (patterns.get(recent4Pat) || 0) >= Math.max(6, n / 8);
+    for (let i = 0; i + 4 <= n; i++) {
+      const p = seq.slice(i, i + 4).join('');
+      patterns.set(p, (patterns.get(p) || 0) + 1);
+    }
+    const recent4Pat = recent4.join('');
+    const recent4Freq = patterns.get(recent4Pat) || 0;
+    const patternOverRepeat = recent4Freq >= Math.max(6, n / 8);
+
+    // Tính cheat probability
     let prob = 0;
     if (zFreq >= 2.5) prob += 0.3;
     if (curStreak >= 6) prob += 0.25;
@@ -160,27 +176,51 @@ class CheatDetector {
     if (patternOverRepeat) prob += 0.2;
     if (suddenFlip) prob += 0.15;
     this.cheatProbability = clamp(prob, 0, 1);
-    if (this.cheatProbability >= 0.6) this.advice = 'reverse';
-    else if (this.cheatProbability >= 0.4) this.advice = 'reduce_confidence';
-    else if (this.cheatProbability >= 0.25) this.advice = 'caution';
-    else this.advice = 'normal';
+
+    // Quyết định advice
+    if (this.cheatProbability >= 0.6) {
+      this.advice = 'reverse';            // Cầu bịp nặng → đảo dự đoán
+    } else if (this.cheatProbability >= 0.4) {
+      this.advice = 'reduce_confidence';  // Giảm confidence -5
+    } else if (this.cheatProbability >= 0.25) {
+      this.advice = 'caution';            // Giảm confidence -3
+    } else {
+      this.advice = 'normal';
+    }
     return this.cheatProbability >= 0.4;
   }
-  getCheatAdvice() { return this.advice; }
+
+  getCheatAdvice() {
+    return this.advice;
+  }
 }
+
+/* ============ 2. ULTRA DICE PATTERN (thuật toán lõi) ============ */
 class UltraDicePattern {
+  constructor() {
+    this.name = 'ultra_dice_pattern';
+  }
+
   getPrediction(history) {
     if (!history || history.length < 10) return null;
     const seq = history.map(r => r.tx === TAI ? 'T' : 'X');
     const n = seq.length;
+
+    // Đo lường
     const freqT = seq.filter(c => c === 'T').length / n;
     const last = seq[n - 1];
+
+    // Streak hiện tại
     let curStreak = 1;
     for (let i = n - 2; i >= 0 && seq[i] === last; i--) curStreak++;
+
+    // Markov order 1 (Laplace smoothing)
     const trans1 = { T: { T: 0, X: 0 }, X: { T: 0, X: 0 } };
     for (let i = 1; i < n; i++) trans1[seq[i - 1]][seq[i]]++;
     const pT_T = (trans1.T.T + 1) / (trans1.T.T + trans1.T.X + 2);
     const pT_X = (trans1.X.T + 1) / (trans1.X.T + trans1.X.X + 2);
+
+    // Markov order 2 (Laplace)
     const trans2 = new Map();
     for (let i = 2; i < n; i++) {
       const k = seq[i - 2] + seq[i - 1];
@@ -190,6 +230,8 @@ class UltraDicePattern {
     const last2 = n >= 2 ? seq[n - 2] + seq[n - 1] : '';
     const c2 = trans2.get(last2) || { T: 0, X: 0 };
     const pT_last2 = (c2.T + 1) / (c2.T + c2.X + 2);
+
+    // Streak continuation
     const runDist = { T: {}, X: {} };
     let i = 0;
     while (i < n) {
@@ -207,149 +249,224 @@ class UltraDicePattern {
       if (len >= curStreak + 1) atLeastL1 += cnt;
     }
     const pRunCont = atLeastL > 0 ? atLeastL1 / atLeastL : 0.5;
+
+    // Tổng hợp 3 tín hiệu
     const pMark1 = last === 'T' ? pT_T : 1 - pT_X;
-    const pT = 0.35 * freqT + 0.30 * pMark1 + 0.20 * pT_last2 + 0.15 * (last === 'T' ? (1 - pRunCont) : pRunCont);
-    return { prediction: pT >= 0.5 ? 'tài' : 'xỉu', confidence: clamp(Math.round(Math.abs(pT - 0.5) * 200 + 55), 55, 95), usedAlgo: 'ultra_dice_pattern' };
+    const pMark2 = pT_last2;
+    const pStreak = last === 'T' ? (1 - pRunCont) : pRunCont;
+
+    // Weight
+    const pT = 0.35 * freqT + 0.30 * pMark1 + 0.20 * pMark2 + 0.15 * pStreak;
+
+    const prediction = pT >= 0.5 ? 'tài' : 'xỉu';
+    const confidence = clamp(Math.round(Math.abs(pT - 0.5) * 200 + 55), 55, 95);
+
+    return {
+      prediction,
+      confidence,
+      usedAlgo: 'ultra_dice_pattern',
+      pT: round4(pT),
+    };
   }
 }
+
+/* ============ 3A. LC79 — HŨ ============ */
 class LC79Hu {
+  constructor() {
+    this.name = 'lc79_hu';
+  }
+
   getPrediction(history) {
     if (!history || history.length < 10) return null;
     const seq = history.map(r => r.tx === TAI ? 'T' : 'X');
     const n = seq.length;
+
+    // Hũ đặc thù: bệt dài (>=4) → theo bệt, bệt ngắn → đảo
     const last = seq[n - 1];
     let curStreak = 1;
     for (let i = n - 2; i >= 0 && seq[i] === last; i--) curStreak++;
+
+    // Cluster density: đếm cụm (2+ cùng phía)
     let tClusters = 0, xClusters = 0;
-    for (let i = 1; i < n; i++) { if (seq[i] === seq[i - 1]) { if (seq[i] === 'T') tClusters++; else xClusters++; } }
+    for (let i = 1; i < n; i++) {
+      if (seq[i] === seq[i - 1]) { if (seq[i] === 'T') tClusters++; else xClusters++; }
+    }
     const clusterBias = (tClusters - xClusters) / Math.max(1, tClusters + xClusters);
+
+    // Jackpot cycle: khoảng cách giữa các burst (streak >= 3)
     const bursts = [];
     let i = 0;
-    while (i < n) { const s = seq[i]; let j = i; while (j < n && seq[j] === s) j++; if (j - i >= 3) bursts.push({ side: s, endIdx: j - 1 }); i = j; }
-    const sinceLastBurst = bursts.length ? (n - 1 - bursts[bursts.length - 1].endIdx) : n;
-    let scoreT = 0, scoreX = 0;
-    if (curStreak >= 4) { if (last === 'T') scoreT += 25; else scoreX += 25; }
-    else if (curStreak <= 2) { if (last === 'T') scoreX += 15; else scoreT += 15; }
-    if (Math.abs(clusterBias) > 0.15) { if (clusterBias > 0) scoreT += Math.round(clusterBias * 40); else scoreX += Math.round(-clusterBias * 40); }
-    if (bursts.length && sinceLastBurst <= 3) { if (bursts[bursts.length - 1].side === 'T') scoreT += 10; else scoreX += 10; }
-    const totalScore = scoreT + scoreX;
-    if (totalScore === 0) return { prediction: last === 'T' ? 'xỉu' : 'tài', confidence: 60, usedAlgo: 'lc79_hu_fallback' };
-    const pT = scoreT / totalScore;
-    return { prediction: pT >= 0.5 ? 'tài' : 'xỉu', confidence: clamp(Math.round(Math.abs(pT - 0.5) * 150 + 55), 55, 92), usedAlgo: 'lc79_hu' };
-  }
-}
-class DualAIHu {
-  constructor() { this.ultra = new UltraDicePattern(); this.lc79 = new LC79Hu(); this.weights = { ultra: 0.6, lc79: 0.4 }; }
-  getPrediction(history) {
-    const u = this.ultra.getPrediction(history), l = this.lc79.getPrediction(history);
-    if (u && l) {
-      if (u.prediction === l.prediction) return { prediction: u.prediction, confidence: Math.min(98, Math.round((u.confidence + l.confidence) / 1.8)), usedAlgo: 'hybrid-agree' };
-      return u.confidence * this.weights.ultra > l.confidence * this.weights.lc79
-        ? { prediction: u.prediction, confidence: u.confidence, usedAlgo: 'hybrid-ultra' }
-        : { prediction: l.prediction, confidence: l.confidence, usedAlgo: 'hybrid-lc79' };
+    while (i < n) {
+      const s = seq[i]; let j = i;
+      while (j < n && seq[j] === s) j++;
+      if (j - i >= 3) bursts.push({ side: s, endIdx: j - 1, len: j - i });
+      i = j;
     }
-    const r = u || l;
-    if (r) return r;
-    return { prediction: history[history.length - 1]?.tx === 'T' ? 'xỉu' : 'tài', confidence: 70, usedAlgo: 'fallback' };
-  }
-}
-class SelfLearning {
-  constructor() { this.reverseMode = false; this.lastPrediction = null; this.lastAlgorithm = null; this.winStreak = 0; this.lossStreak = 0; this.totalWins = 0; this.totalLosses = 0; }
-  applyReverse(prediction) { return this.reverseMode ? (prediction === 'tài' ? 'xỉu' : 'tài') : prediction; }
-  getConfidenceAdjustment(baseConfidence) {
-    let adj = baseConfidence;
-    if (this.winStreak >= 3) adj += 3;
-    else if (this.lossStreak >= 3) adj -= 5;
-    else if (this.lossStreak >= 2) adj -= 2;
-    if (this.lossStreak >= 4) { this.reverseMode = !this.reverseMode; this.lossStreak = 0; }
-    return clamp(Math.round(adj), 50, 98);
-  }
-  recordResult(prediction, actualTx) {
-    const win = (prediction === 'tài' ? 'T' : 'X') === txShort(actualTx);
-    if (win) { this.winStreak++; this.lossStreak = 0; this.totalWins++; }
-    else { this.lossStreak++; this.winStreak = 0; this.totalLosses++; }
-    return win;
-  }
-}
-class HuPredictor {
-  constructor() { this.cheatDetector = new CheatDetector(); this.dualAI = new DualAIHu(); this.selfLearning = new SelfLearning(); }
-  getPrediction(history) {
-    if (!history || history.length < 10) return null;
-    this.cheatDetector.detectAnomaly(history);
-    const cheatAdvice = this.cheatDetector.getCheatAdvice();
-    const prediction = this.dualAI.getPrediction(history);
-    if (cheatAdvice === 'reverse') { prediction.prediction = prediction.prediction === 'tài' ? 'xỉu' : 'tài'; prediction.confidence = Math.min(98, prediction.confidence + 5); }
-    else if (cheatAdvice === 'caution') prediction.confidence = Math.max(70, prediction.confidence - 3);
-    else if (cheatAdvice === 'reduce_confidence') prediction.confidence = Math.max(65, prediction.confidence - 5);
-    const finalPrediction = this.selfLearning.applyReverse(prediction.prediction);
-    this.selfLearning.lastPrediction = finalPrediction;
-    this.selfLearning.lastAlgorithm = prediction.usedAlgo;
-    const finalConfidence = this.selfLearning.getConfidenceAdjustment(prediction.confidence);
-    return { prediction: finalPrediction, confidence: finalConfidence, usedAlgo: prediction.usedAlgo, reverseMode: this.selfLearning.reverseMode, cheatDetected: cheatAdvice !== 'normal', cheatProbability: this.cheatDetector.cheatProbability };
+    const sinceLastBurst = bursts.length ? (n - 1 - bursts[bursts.length - 1].endIdx) : n;
+
+    // Scoring
+    let scoreT = 0, scoreX = 0;
+
+    // Bệt dài → continue
+    if (curStreak >= 4) {
+      if (last === 'T') scoreT += 25; else scoreX += 25;
+    }
+    // Bệt ngắn → đảo
+    else if (curStreak <= 2) {
+      if (last === 'T') scoreX += 15; else scoreT += 15;
+    }
+    // Cluster bias
+    if (Math.abs(clusterBias) > 0.15) {
+      if (clusterBias > 0) scoreT += Math.round(clusterBias * 40);
+      else scoreX += Math.round(-clusterBias * 40);
+    }
+    // Burst gần → theo hướng burst
+    if (bursts.length && sinceLastBurst <= 3) {
+      if (bursts[bursts.length - 1].side === 'T') scoreT += 10;
+      else scoreX += 10;
+    }
+
+    const totalScore = scoreT + scoreX;
+    if (totalScore === 0) {
+      // Fallback: theo last
+      const pred = last === 'T' ? 'xỉu' : 'tài';
+      return { prediction: pred, confidence: 60, usedAlgo: 'lc79_hu_fallback' };
+    }
+
+    const pT = scoreT / totalScore;
+    const prediction = pT >= 0.5 ? 'tài' : 'xỉu';
+    const confidence = clamp(Math.round(Math.abs(pT - 0.5) * 150 + 55), 55, 92);
+
+    return {
+      prediction,
+      confidence,
+      usedAlgo: 'lc79_hu',
+      pT: round4(pT),
+    };
   }
 }
 
-
-/* =========================================================================
-   DUAL AI TỔNG HỢP (từ lc79(2bàn).txt) DÙNG CHUNG CHO CẢ 2 BÀN HŨ & MD5
-   (Giữ nguyên toàn bộ code cũ phía trên & phía dưới, không xoá)
-   ========================================================================= */
+/* ============ 3B. LC79 — MD5 ============ */
 class LC79MD5 {
+  constructor() {
+    this.name = 'lc79_md5';
+  }
+
   getPrediction(history) {
     if (!history || history.length < 10) return null;
     const seq = history.map(r => r.tx === TAI ? 'T' : 'X');
     const n = seq.length;
-    const last = seq[n - 1];
-    let curStreak = 1;
-    for (let i = n - 2; i >= 0 && seq[i] === last; i--) curStreak++;
-    // Đếm xen kẽ gần đây
-    let altLen = 1;
-    for (let i = n - 1; i >= 1; i--) { if (seq[i] !== seq[i - 1]) altLen++; else break; }
-    // Trọng số MD5: ưu tiên bắt cầu bệt/đảo và xu hướng 10 phiên gần nhất
-    const recent10 = seq.slice(-10);
-    const t10 = recent10.filter(c => c === 'T').length;
+
+    // MD5 đặc thù: pattern matching + dice triple bias
     let scoreT = 0, scoreX = 0;
-    if (altLen >= 4) {
-      if (last === 'T') scoreX += 25; else scoreT += 25;
-    } else if (curStreak >= 4) {
-      if (last === 'T') scoreT += 22; else scoreX += 22;
-    } else if (curStreak === 1) {
-      if (last === 'T') scoreX += 12; else scoreT += 12;
+
+    // 1. Pattern 3 ký tự cuối
+    if (n >= 4) {
+      const pat = seq.slice(-3).join('');
+      let nextT = 0, nextX = 0;
+      for (let i = 0; i + 3 < n; i++) {
+        if (seq.slice(i, i + 3).join('') === pat) {
+          if (seq[i + 3] === 'T') nextT++;
+          else nextX++;
+        }
+      }
+      if (nextT + nextX >= 3) {
+        const bias = (nextT - nextX) / (nextT + nextX);
+        if (bias > 0.15) scoreT += Math.round(bias * 30);
+        else if (bias < -0.15) scoreX += Math.round(-bias * 30);
+      }
     }
-    if (t10 >= 7) scoreX += 18;
-    else if (t10 <= 3) scoreT += 18;
-    else if (t10 >= 6) scoreT += 8;
-    else if (t10 <= 4) scoreX += 8;
+
+    // 2. Pattern 4 ký tự cuối
+    if (n >= 5) {
+      const pat = seq.slice(-4).join('');
+      let nextT = 0, nextX = 0;
+      for (let i = 0; i + 4 < n; i++) {
+        if (seq.slice(i, i + 4).join('') === pat) {
+          if (seq[i + 4] === 'T') nextT++;
+          else nextX++;
+        }
+      }
+      if (nextT + nextX >= 3) {
+        const bias = (nextT - nextX) / (nextT + nextX);
+        if (bias > 0.15) scoreT += Math.round(bias * 25);
+        else if (bias < -0.15) scoreX += Math.round(-bias * 25);
+      }
+    }
+
+    // 3. Dice triple bias (chỉ dùng nếu có dữ liệu d1/d2/d3)
+    let evenScore = 0, highScore = 0, triplesUsed = 0;
+    for (let i = Math.max(0, history.length - 10); i < history.length; i++) {
+      const h = history[i];
+      if (h.d1 != null && h.d2 != null && h.d3 != null) {
+        const sum = Number(h.d1) + Number(h.d2) + Number(h.d3);
+        if (sum % 2 === 0) evenScore++; else evenScore--;
+        if (sum >= 12) highScore++; else if (sum <= 9) highScore--;
+        triplesUsed++;
+      }
+    }
+    if (triplesUsed >= 5) {
+      const evenRatio = evenScore / triplesUsed;
+      const highRatio = highScore / triplesUsed;
+      if (Math.abs(evenRatio) > 0.2) {
+        if (evenRatio > 0) scoreT += Math.round(evenRatio * 15);
+        else scoreX += Math.round(-evenRatio * 15);
+      }
+      if (Math.abs(highRatio) > 0.2) {
+        if (highRatio > 0) scoreT += Math.round(highRatio * 15);
+        else scoreX += Math.round(-highRatio * 15);
+      }
+    }
+
+    // 4. Frequency fallback
+    const freqT = seq.filter(c => c === 'T').length / n;
+    if (Math.abs(freqT - 0.5) > 0.1) {
+      if (freqT > 0.5) scoreT += Math.round((freqT - 0.5) * 20);
+      else scoreX += Math.round((0.5 - freqT) * 20);
+    }
+
     const totalScore = scoreT + scoreX;
-    if (totalScore === 0) return { prediction: last === 'T' ? 'xỉu' : 'tài', confidence: 62, usedAlgo: 'lc79_md5_fallback' };
+    if (totalScore === 0) {
+      const last = seq[n - 1];
+      const pred = last === 'T' ? 'xỉu' : 'tài';
+      return { prediction: pred, confidence: 58, usedAlgo: 'lc79_md5_fallback' };
+    }
+
     const pT = scoreT / totalScore;
-    return { prediction: pT >= 0.5 ? 'tài' : 'xỉu', confidence: clamp(Math.round(Math.abs(pT - 0.5) * 150 + 55), 55, 92), usedAlgo: 'lc79_md5' };
+    const prediction = pT >= 0.5 ? 'tài' : 'xỉu';
+    const confidence = clamp(Math.round(Math.abs(pT - 0.5) * 160 + 55), 55, 93);
+
+    return {
+      prediction,
+      confidence,
+      usedAlgo: 'lc79_md5',
+      pT: round4(pT),
+    };
   }
 }
 
+/* ============ 4. DUAL AI ============ */
 class DualAI {
   constructor(gameType) {
     this.gameType = gameType;
     this.ultra = new UltraDicePattern();
-    if (gameType === 'hu') {
-      this.lc79 = new LC79Hu();
-    } else {
-      this.lc79 = new LC79MD5();
-    }
+    this.lc79 = gameType === 'hu' ? new LC79Hu() : new LC79MD5();
     this.weights = { ultra: 0.6, lc79: 0.4 };
   }
+
   updateWeights(ultraScore, lc79Score) {
     const total = ultraScore + lc79Score;
     if (total > 0) {
       this.weights = { ultra: ultraScore / total, lc79: lc79Score / total };
     }
   }
+
   getPrediction(history) {
     const ultraResult = this.ultra.getPrediction(history);
     const lc79Result = this.lc79.getPrediction(history);
-    let finalPred = null;
-    let finalConf = 0;
-    let usedAlgo = '';
+
+    let finalPred = null, finalConf = 0, usedAlgo = '';
+
     if (ultraResult && !lc79Result) {
       finalPred = ultraResult.prediction;
       finalConf = ultraResult.confidence;
@@ -359,16 +476,15 @@ class DualAI {
       finalConf = lc79Result.confidence;
       usedAlgo = 'lc79';
     } else if (ultraResult && lc79Result) {
-      const ultraWeight = this.weights.ultra;
-      const lc79Weight = this.weights.lc79;
+      const uw = this.weights.ultra, lw = this.weights.lc79;
       if (ultraResult.prediction === lc79Result.prediction) {
         finalPred = ultraResult.prediction;
         finalConf = Math.min(98, Math.round((ultraResult.confidence + lc79Result.confidence) / 1.8));
         usedAlgo = 'hybrid-agree';
       } else {
-        const ultraScore = ultraResult.confidence * ultraWeight;
-        const lc79Score = lc79Result.confidence * lc79Weight;
-        if (ultraScore > lc79Score) {
+        const us = ultraResult.confidence * uw;
+        const ls = lc79Result.confidence * lw;
+        if (us > ls) {
           finalPred = ultraResult.prediction;
           finalConf = ultraResult.confidence;
           usedAlgo = 'hybrid-ultra';
@@ -388,33 +504,88 @@ class DualAI {
   }
 }
 
-class Lc79Predictor {
+/* ============ 5. SELF LEARNING ============ */
+class SelfLearning {
+  constructor() {
+    this.reverseMode = false;
+    this.lastPrediction = null;
+    this.lastAlgorithm = null;
+    this.winStreak = 0;
+    this.lossStreak = 0;
+    this.totalWins = 0;
+    this.totalLosses = 0;
+    this.confidenceAdjustments = { boost: 0, penalty: 0 };
+  }
+
+  applyReverse(prediction) {
+    if (!this.reverseMode) return prediction;
+    return prediction === 'tài' ? 'xỉu' : 'tài';
+  }
+
+  getConfidenceAdjustment(baseConfidence) {
+    // Nếu đang thắng streak → boost nhẹ
+    let adj = baseConfidence;
+    if (this.winStreak >= 3) adj += 3;
+    else if (this.lossStreak >= 3) adj -= 5;
+    else if (this.lossStreak >= 2) adj -= 2;
+
+    // Auto-toggle reverse nếu thua nhiều
+    if (this.lossStreak >= 4) {
+      this.reverseMode = !this.reverseMode;
+      this.lossStreak = 0;
+    }
+
+    return clamp(Math.round(adj), 50, 98);
+  }
+
+  recordResult(prediction, actualTx) {
+    const predTx = prediction === 'tài' ? 'T' : 'X';
+    const actualShort = txShort(actualTx);
+    const win = predTx === actualShort;
+    if (win) {
+      this.winStreak++; this.lossStreak = 0; this.totalWins++;
+    } else {
+      this.lossStreak++; this.winStreak = 0; this.totalLosses++;
+    }
+    return win;
+  }
+}
+
+/* ============ 6. PREDICTOR (wrapper — flow chính) ============ */
+class Predictor {
   constructor(gameType) {
     this.gameType = gameType;
     this.cheatDetector = new CheatDetector();
     this.dualAI = new DualAI(gameType);
     this.selfLearning = new SelfLearning();
   }
+
   getPrediction(history) {
     if (!history || history.length < 10) return null;
+
     const isCheating = this.cheatDetector.detectAnomaly(history);
     const cheatAdvice = this.cheatDetector.getCheatAdvice();
+
     let prediction = this.dualAI.getPrediction(history);
+
+    // Áp dụng cheat advice
     if (cheatAdvice === 'reverse') {
       const originalPred = prediction.prediction;
       prediction.prediction = originalPred === 'tài' ? 'xỉu' : 'tài';
       prediction.confidence = Math.min(98, prediction.confidence + 5);
-      console.log(`🛡️ [${this.gameType.toUpperCase()}] PHÁT HIỆN CẦU BỊP! Đảo ngược: ${originalPred} → ${prediction.prediction}`);
     } else if (cheatAdvice === 'caution') {
       prediction.confidence = Math.max(70, prediction.confidence - 3);
     } else if (cheatAdvice === 'reduce_confidence') {
       prediction.confidence = Math.max(65, prediction.confidence - 5);
     }
+
+    // Self learning apply reverse
     const finalPrediction = this.selfLearning.applyReverse(prediction.prediction);
     this.selfLearning.lastPrediction = finalPrediction;
     this.selfLearning.lastAlgorithm = prediction.usedAlgo;
+
     let finalConfidence = this.selfLearning.getConfidenceAdjustment(prediction.confidence);
-    console.log(`🎯 [${this.gameType.toUpperCase()}] Dự đoán: ${finalPrediction} (${finalConfidence}%) | Algo: ${prediction.usedAlgo} | Reverse: ${this.selfLearning.reverseMode}`);
+
     return {
       prediction: finalPrediction,
       confidence: finalConfidence,
@@ -426,597 +597,10 @@ class Lc79Predictor {
   }
 }
 
-/* [DISABLED 10g2 - Giữ nguyên code cũ, không xoá]
-/* =========================================================================
-   THUẬT TOÁN BÀN MD5: tt minh 10g2 (JS port đầy đủ, giữ nguyên tên DB & algo)
-   ========================================================================= *\/
-const MAX_CONFIDENCE_MD5 = 90;
-const REPLAY_N_MD5 = 50;
-
-function makeCounterMap() {
-  const m = new Map();
-  return {
-    get(k) {
-      if (!m.has(k)) m.set(k, { 'Tài': 0, 'Xỉu': 0 });
-      return m.get(k);
-    },
-    has(k) { return m.has(k); },
-    clear() { m.clear(); },
-  };
-}
-
-const HASH_DEEP_DB = { 13: makeCounterMap(), 10: makeCounterMap(), 7: makeCounterMap(), 5: makeCounterMap() };
-const MD5_BIT_DB = Array.from({ length: 128 }, () => ({ 'Tài': 0, 'Xỉu': 0 }));
-const MD5_NGRAM_DB = { 2: makeCounterMap(), 3: makeCounterMap(), 4: makeCounterMap() };
-const MD5_HAMMING_DB = makeCounterMap();
-const MD5_DELTA_DB = { 1: makeCounterMap(), 2: makeCounterMap(), 3: makeCounterMap() };
-const MD5_HEX_DIGIT_DB = Array.from({ length: 32 }, () => Array.from({ length: 16 }, () => ({ 'Tài': 0, 'Xỉu': 0 })));
-const MD5_SUM_MOD_DB = {
-  mod3: Array.from({ length: 3 }, () => ({ 'Tài': 0, 'Xỉu': 0 })),
-  mod5: Array.from({ length: 5 }, () => ({ 'Tài': 0, 'Xỉu': 0 })),
-  mod7: Array.from({ length: 7 }, () => ({ 'Tài': 0, 'Xỉu': 0 })),
-};
-
-// Pure JS MD5 (đồng bộ, chạy trên Cloudflare Workers không cần Node crypto)
-function md5Hex(inputStr) {
-  function rotl(x, n) { return (x << n) | (x >>> (32 - n)); }
-  const bytes = new TextEncoder().encode(inputStr);
-  const origLen = bytes.length;
-  const bitLen = origLen * 8;
-  const withOneLen = origLen + 1;
-  const padLen = (withOneLen % 64 <= 56) ? (56 - withOneLen % 64) : (120 - withOneLen % 64);
-  const buf = new Uint8Array(origLen + 1 + padLen + 8);
-  buf.set(bytes);
-  buf[origLen] = 0x80;
-  const view = new DataView(buf.buffer);
-  view.setUint32(buf.length - 8, bitLen >>> 0, true);
-  view.setUint32(buf.length - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
-
-  const K = [
-    0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
-    0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
-    0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
-    0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
-    0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
-    0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
-    0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
-    0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391,
-  ];
-  const S = [
-    7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
-    5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
-    4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
-    6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21,
-  ];
-  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
-  for (let i = 0; i < buf.length; i += 64) {
-    const M = new Uint32Array(16);
-    for (let j = 0; j < 16; j++) M[j] = view.getUint32(i + j * 4, true);
-    let A = a0, B = b0, C = c0, D = d0;
-    for (let k = 0; k < 64; k++) {
-      let F, g;
-      if (k < 16) { F = (B & C) | (~B & D); g = k; }
-      else if (k < 32) { F = (D & B) | (~D & C); g = (5 * k + 1) % 16; }
-      else if (k < 48) { F = B ^ C ^ D; g = (3 * k + 5) % 16; }
-      else { F = C ^ (B | ~D); g = (7 * k) % 16; }
-      const temp = D;
-      D = C; C = B;
-      B = (B + rotl((A + F + K[k] + M[g]) >>> 0, S[k])) >>> 0;
-      A = temp;
-    }
-    a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
-  }
-  const out = new Uint8Array(16);
-  const ov = new DataView(out.buffer);
-  ov.setUint32(0, a0, true); ov.setUint32(4, b0, true); ov.setUint32(8, c0, true); ov.setUint32(12, d0, true);
-  return Array.from(out, b => b.toString(16).padStart(2, '0')).join('');
-}
-
-function oppTX(v) { return v === 'Tài' ? 'Xỉu' : 'Tài'; }
-function countStreakTX(results) {
-  if (!results.length) return 0;
-  const r0 = results[0]; let c = 1;
-  for (let i = 1; i < results.length; i++) { if (results[i] === r0) c++; else break; }
-  return c;
-}
-function countAlternationsTX(results, maxLen = 15) {
-  let c = 0;
-  for (let i = 0; i < Math.min(results.length - 1, maxLen); i++) {
-    if (results[i] !== results[i + 1]) c++; else break;
-  }
-  return c;
-}
-function regimeTX(results) {
-  if (results.length < 5) return 'balanced';
-  const alt = countAlternationsTX(results, 12);
-  const streak = countStreakTX(results);
-  if (alt >= 4 && alt > streak) return 'alternation';
-  if (streak >= 3) return 'streak';
-  return 'balanced';
-}
-function encodeTX(results, length) {
-  if (!results || results.length < length) return null;
-  let s = '';
-  for (let i = 0; i < length; i++) s += results[i] === 'Tài' ? 'T' : 'X';
-  return s;
-}
-function hashDeepMD5(txString, depthLevel = 2) {
-  if (!txString) return null;
-  let h = md5Hex(`leminh_deep_${depthLevel}|${txString}`);
-  for (let k = 0; k < depthLevel - 1; k++) h = md5Hex(`${h}|salt_${depthLevel}`);
-  return h;
-}
-function hashToBits(hex) {
-  if (!hex) return [];
-  const bits = [];
-  for (let i = 0; i < hex.length; i++) {
-    const v = parseInt(hex[i], 16);
-    for (const sh of [3, 2, 1, 0]) bits.push((v >> sh) & 1);
-  }
-  return bits;
-}
-function hammingDist(h1, h2) {
-  if (!h1 || !h2 || h1.length !== h2.length) return 0;
-  const b1 = hashToBits(h1), b2 = hashToBits(h2);
-  let d = 0;
-  for (let i = 0; i < b1.length; i++) if (b1[i] !== b2[i]) d++;
-  return d;
-}
-function hashSumMod(hex) {
-  if (!hex) return [0, 0, 0];
-  let total = 0;
-  for (let i = 0; i < hex.length; i++) total += parseInt(hex[i], 16);
-  return [total % 3, total % 5, total % 7];
-}
-function hexDelta(h1, h2) {
-  if (!h1 || !h2 || h1.length !== h2.length) return null;
-  let out = '';
-  for (let i = 0; i < h1.length; i++) out += (parseInt(h1[i], 16) ^ parseInt(h2[i], 16)).toString(16);
-  return out;
-}
-function zScoreLaplace(cnt) {
-  const total = cnt['Tài'] + cnt['Xỉu'];
-  if (total === 0) return { total: 0, pTai: 0.5, z: 0 };
-  const pTai = (cnt['Tài'] + 1) / (total + 2);
-  const z = (pTai - 0.5) / Math.sqrt(0.25 / (total + 2));
-  return { total, pTai, z };
-}
-
-function resetAllDatabasesMD5() {
-  for (const d of [5, 7, 10, 13]) HASH_DEEP_DB[d].clear();
-  for (let b = 0; b < 128; b++) { MD5_BIT_DB[b]['Tài'] = 0; MD5_BIT_DB[b]['Xỉu'] = 0; }
-  for (const ng of [2, 3, 4]) MD5_NGRAM_DB[ng].clear();
-  MD5_HAMMING_DB.clear();
-  for (const off of [1, 2, 3]) MD5_DELTA_DB[off].clear();
-  for (let pos = 0; pos < 32; pos++) for (let val = 0; val < 16; val++) { MD5_HEX_DIGIT_DB[pos][val]['Tài'] = 0; MD5_HEX_DIGIT_DB[pos][val]['Xỉu'] = 0; }
-  for (const modName of ['mod3', 'mod5', 'mod7']) for (const bucket of MD5_SUM_MOD_DB[modName]) { bucket['Tài'] = 0; bucket['Xỉu'] = 0; }
-}
-
-function learnHashDeepFromHistory(valid) {
-  resetAllDatabasesMD5();
-  const n = valid.length;
-  if (n < 15) return;
-  for (const depth of [5, 7, 10, 13]) {
-    if (n <= depth) continue;
-    const db = HASH_DEEP_DB[depth];
-    for (let i = depth; i < n; i++) {
-      const history = valid.slice(i - depth, i).map(v => v.result).reverse();
-      const tx = encodeTX(history, depth);
-      const h = hashDeepMD5(tx, 2);
-      if (h) db.get(h)[valid[i].result]++;
-    }
-  }
-  if (n < 20) return;
-  const hashList = [];
-  for (let i = 13; i < n; i++) {
-    const history = valid.slice(i - 13, i).map(v => v.result).reverse();
-    const tx = encodeTX(history, 13);
-    const h = hashDeepMD5(tx, 2);
-    if (h) hashList.push([h, valid[i].result]);
-  }
-  for (const [h, res] of hashList) {
-    const bits = hashToBits(h);
-    for (let bitIdx = 0; bitIdx < 128; bitIdx++) if (bits[bitIdx] === 1) MD5_BIT_DB[bitIdx][res]++;
-    for (const ngSize of [2, 3, 4]) for (let start = 0; start <= h.length - ngSize; start++) MD5_NGRAM_DB[ngSize].get(h.slice(start, start + ngSize))[res]++;
-    for (let pos = 0; pos < Math.min(32, h.length); pos++) MD5_HEX_DIGIT_DB[pos][parseInt(h[pos], 16)][res]++;
-    const [m3, m5, m7] = hashSumMod(h);
-    MD5_SUM_MOD_DB.mod3[m3][res]++; MD5_SUM_MOD_DB.mod5[m5][res]++; MD5_SUM_MOD_DB.mod7[m7][res]++;
-  }
-  for (let i = 0; i < hashList.length - 1; i++) {
-    const hd = hammingDist(hashList[i][0], hashList[i + 1][0]);
-    MD5_HAMMING_DB.get(Math.floor(hd / 8))[hashList[i + 1][1]]++;
-  }
-  for (let i = 0; i < hashList.length; i++) {
-    for (const offset of [1, 2, 3]) {
-      if (i + offset < hashList.length) {
-        const delta = hexDelta(hashList[i][0], hashList[i + offset][0]);
-        if (delta) MD5_DELTA_DB[offset].get(delta)[hashList[i][1]]++;
-      }
-    }
-  }
-}
-
-function algoHashDeepLookup(results) {
-  const score = { 'Tài': 0, 'Xỉu': 0 };
-  let totalSamples = 0;
-  for (const [depth, wf] of [[13, 1.0], [10, 0.8], [7, 0.6], [5, 0.4]]) {
-    const h = hashDeepMD5(encodeTX(results, depth), 2);
-    const db = HASH_DEEP_DB[depth];
-    if (!h || !db.has(h)) continue;
-    const cnt = db.get(h);
-    const { total, pTai, z } = zScoreLaplace(cnt);
-    if (total < 2) continue;
-    score[pTai > 0.5 ? 'Tài' : 'Xỉu'] += Math.min(24, 10 + Math.abs(z) * 4) * wf;
-    totalSamples += total;
-  }
-  if (totalSamples < 3 || score['Tài'] === score['Xỉu']) return null;
-  const pred = score['Tài'] > score['Xỉu'] ? 'Tài' : 'Xỉu';
-  const zTotal = (Math.max(score['Tài'], score['Xỉu']) / (score['Tài'] + score['Xỉu']) - 0.5) * 4;
-  if (Math.abs(zTotal) < 1.2) return null;
-  return [pred, Math.min(25, 10 + Math.abs(zTotal) * 5), `hash_deep_multi_${totalSamples}`];
-}
-function algoMd5BitAnalysis(results) {
-  if (results.length < 13) return null;
-  const bits = hashToBits(hashDeepMD5(encodeTX(results, 13), 2));
-  if (bits.length < 128) return null;
-  let st = 0, sx = 0, active = 0;
-  for (let b = 0; b < 128; b++) {
-    if (bits[b] !== 1) continue;
-    const { total, pTai, z } = zScoreLaplace(MD5_BIT_DB[b]);
-    if (total < 5 || Math.abs(z) < 0.8) continue;
-    const w = Math.abs(z) * 2;
-    if (pTai > 0.5) st += w; else sx += w;
-    active++;
-  }
-  if (active < 5 || st === sx) return null;
-  const ratio = Math.max(st, sx) / (st + sx);
-  if (ratio < 0.58) return null;
-  return [st > sx ? 'Tài' : 'Xỉu', Math.min(22, 10 + (ratio - 0.5) * 40), `md5_bit_${active}`];
-}
-function algoMd5Ngram(results) {
-  if (results.length < 13) return null;
-  const h = hashDeepMD5(encodeTX(results, 13), 2);
-  if (!h) return null;
-  let st = 0, sx = 0, grams = 0;
-  for (const [ng, wf] of [[2, 0.5], [3, 1.0], [4, 1.5]]) {
-    const db = MD5_NGRAM_DB[ng];
-    for (let i = 0; i <= h.length - ng; i++) {
-      const g = h.slice(i, i + ng);
-      if (!db.has(g)) continue;
-      const { total, pTai, z } = zScoreLaplace(db.get(g));
-      if (total < 3 || Math.abs(z) < 1.0) continue;
-      const w = Math.abs(z) * 2 * wf;
-      if (pTai > 0.5) st += w; else sx += w;
-      grams++;
-    }
-  }
-  if (grams < 8 || st === sx) return null;
-  const ratio = Math.max(st, sx) / (st + sx);
-  if (ratio < 0.58) return null;
-  return [st > sx ? 'Tài' : 'Xỉu', Math.min(20, 10 + (ratio - 0.5) * 35), `md5_ngram_${grams}`];
-}
-function algoMd5Hamming(results) {
-  if (results.length < 15) return null;
-  const hNow = hashDeepMD5(encodeTX(results, 13), 2);
-  const hPrev = hashDeepMD5(encodeTX(results.slice(1), 13), 2);
-  if (!hNow || !hPrev) return null;
-  const hd = hammingDist(hNow, hPrev);
-  const binKey = Math.floor(hd / 8);
-  if (!MD5_HAMMING_DB.has(binKey)) return null;
-  const { total, pTai, z } = zScoreLaplace(MD5_HAMMING_DB.get(binKey));
-  if (total < 4 || Math.abs(z) < 1.2) return null;
-  return [pTai > 0.5 ? 'Tài' : 'Xỉu', Math.min(18, 10 + Math.abs(z) * 3), `md5_hamming_${hd}`];
-}
-function algoMd5DeltaChain(results) {
-  const n = results.length;
-  if (n < 15) return null;
-  const hNow = hashDeepMD5(encodeTX(results, 13), 2);
-  if (!hNow) return null;
-  let st = 0, sx = 0, hits = 0;
-  for (const offset of [1, 2, 3]) {
-    if (n <= 13 + offset - 1) continue;
-    const delta = hexDelta(hNow, hashDeepMD5(encodeTX(results.slice(offset), 13), 2));
-    if (!delta || !MD5_DELTA_DB[offset].has(delta)) continue;
-    const { total, pTai, z } = zScoreLaplace(MD5_DELTA_DB[offset].get(delta));
-    if (total < 2 || Math.abs(z) < 1.0) continue;
-    const w = Math.abs(z) * 2 * (1 / offset);
-    if (pTai > 0.5) st += w; else sx += w;
-    hits++;
-  }
-  if (hits < 1 || st === sx) return null;
-  const ratio = Math.max(st, sx) / (st + sx);
-  if (ratio < 0.58) return null;
-  return [st > sx ? 'Tài' : 'Xỉu', Math.min(20, 10 + (ratio - 0.5) * 30), `md5_delta_${hits}`];
-}
-function algoMd5HexDigit(results) {
-  if (results.length < 13) return null;
-  const h = hashDeepMD5(encodeTX(results, 13), 2);
-  if (!h) return null;
-  let st = 0, sx = 0, active = 0;
-  for (let pos = 0; pos < Math.min(32, h.length); pos++) {
-    const { total, pTai, z } = zScoreLaplace(MD5_HEX_DIGIT_DB[pos][parseInt(h[pos], 16)]);
-    if (total < 5 || Math.abs(z) < 1.0) continue;
-    const w = Math.abs(z) * 2;
-    if (pTai > 0.5) st += w; else sx += w;
-    active++;
-  }
-  if (active < 5 || st === sx) return null;
-  const ratio = Math.max(st, sx) / (st + sx);
-  if (ratio < 0.58) return null;
-  return [st > sx ? 'Tài' : 'Xỉu', Math.min(20, 10 + (ratio - 0.5) * 35), `md5_hex_digit_${active}`];
-}
-function algoMd5SumMod(results) {
-  if (results.length < 13) return null;
-  const h = hashDeepMD5(encodeTX(results, 13), 2);
-  if (!h) return null;
-  const [m3, m5, m7] = hashSumMod(h);
-  let st = 0, sx = 0, hits = 0;
-  for (const [modName, key, wf] of [['mod3', m3, 0.7], ['mod5', m5, 1.0], ['mod7', m7, 1.3]]) {
-    const { total, pTai, z } = zScoreLaplace(MD5_SUM_MOD_DB[modName][key]);
-    if (total < 5 || Math.abs(z) < 1.0) continue;
-    const w = Math.abs(z) * 2 * wf;
-    if (pTai > 0.5) st += w; else sx += w;
-    hits++;
-  }
-  if (hits < 1 || st === sx) return null;
-  const ratio = Math.max(st, sx) / (st + sx);
-  if (ratio < 0.58) return null;
-  return [st > sx ? 'Tài' : 'Xỉu', Math.min(18, 10 + (ratio - 0.5) * 30), `md5_sum_mod_${hits}`];
-}
-function algo5pAlternation(results) {
-  const n = results.length;
-  if (n < 10) return null;
-  const last5 = results.slice(0, 5);
-  let alt = 0;
-  for (let i = 0; i < 4; i++) if (last5[i] !== last5[i + 1]) alt++;
-  const key5 = last5.join(',');
-  let tNext = 0, xNext = 0;
-  for (let i = 0; i < Math.min(n - 5, 50); i++) {
-    if (results.slice(i, i + 5).join(',') === key5) { if (results[i + 5] === 'Tài') tNext++; else xNext++; }
-  }
-  const tot = tNext + xNext;
-  const pTai = (tNext + 1) / (tot + 2);
-  if (alt === 4) {
-    if (tot >= 3 && pTai >= 0.62) return ['Tài', Math.min(24, 13 + (pTai - 0.5) * 25), '5p_alt_data_T'];
-    if (tot >= 3 && pTai <= 0.38) return ['Xỉu', Math.min(24, 13 + (0.5 - pTai) * 25), '5p_alt_data_X'];
-    return [oppTX(last5[0]), 18, '5p_alt_continue'];
-  }
-  if (alt === 3) {
-    if (tot >= 3 && pTai >= 0.62) return ['Tài', Math.min(22, 12 + (pTai - 0.5) * 22), '5p_alt_reverse_data_T'];
-    if (tot >= 3 && pTai <= 0.38) return ['Xỉu', Math.min(22, 12 + (0.5 - pTai) * 22), '5p_alt_reverse_data_X'];
-    return [oppTX(last5[0]), 15, '5p_alt_reverse'];
-  }
-  return null;
-}
-function algoTrendBreak(results) {
-  const n = results.length;
-  if (n < 20) return null;
-  const b = results.slice(0, 20).reverse().map(r => r === 'Tài' ? 1 : 0);
-  const xMean = 9.5, yMean = b.reduce((a, c) => a + c, 0) / 20;
-  let num = 0, den = 0;
-  for (let i = 0; i < 20; i++) { num += (i - xMean) * (b[i] - yMean); den += (i - xMean) ** 2; }
-  const slope = den ? num / den : 0;
-  const last3Sum = b[17] + b[18] + b[19];
-  if (slope > 0.04 && last3Sum <= 1) return ['Tài', Math.min(20, 12 + Math.abs(slope) * 30), 'trend_bounce_T'];
-  if (slope < -0.04 && last3Sum >= 2) return ['Xỉu', Math.min(20, 12 + Math.abs(slope) * 30), 'trend_bounce_X'];
-  if (Math.abs(slope) > 0.08) {
-    const lastDir = last3Sum >= 2 ? 'Tài' : 'Xỉu';
-    if ((slope > 0 && lastDir === 'Tài') || (slope < 0 && lastDir === 'Xỉu')) return [lastDir, Math.min(18, 12 + Math.abs(slope) * 25), 'trend_continue'];
-  }
-  return null;
-}
-function algoBreakRhythm(results) {
-  if (results.length < 12) return null;
-  const last8 = results.slice(0, 8);
-  let alt = 0;
-  for (let i = 0; i < 7; i++) if (last8[i] !== last8[i + 1]) alt++;
-  if (alt >= 5 && alt <= 6) return [oppTX(last8[0]), 16, 'break_rhythm_alt'];
-  if (alt <= 2) return [last8[0], 14, 'break_rhythm_streak'];
-  return null;
-}
-function dataMarkov2(results) {
-  const n = results.length;
-  if (n < 20) return null;
-  const counts = { 'Tài': 1, 'Xỉu': 1 };
-  for (let i = 0; i < Math.min(n - 2, 60); i++) {
-    if (results[i + 2] === results[1] && results[i + 1] === results[0]) counts[results[i]]++;
-  }
-  const total = counts['Tài'] + counts['Xỉu'];
-  if (total < 6) return null;
-  const z = (counts['Tài'] / total - 0.5) / Math.sqrt(0.25 / total);
-  if (Math.abs(z) < 1.2) return null;
-  return [counts['Tài'] / total > 0.5 ? 'Tài' : 'Xỉu', Math.min(20, 9 + Math.abs(z) * 3), 'markov2_data'];
-}
-function dataPattern3(results) {
-  const n = results.length;
-  if (n < 25) return null;
-  const key = results.slice(0, 3).join(',');
-  let tNext = 0, xNext = 0;
-  for (let i = 0; i < Math.min(n - 3, 60); i++) {
-    if (results.slice(i, i + 3).join(',') === key) { if (results[i + 3] === 'Tài') tNext++; else xNext++; }
-  }
-  const tot = tNext + xNext;
-  if (tot < 4) return null;
-  const p = (tNext + 1) / (tot + 2);
-  if (p >= 0.68) return ['Tài', Math.min(18, 10 + (p - 0.5) * 20), 'pattern3_data'];
-  if (p <= 0.32) return ['Xỉu', Math.min(18, 10 + (0.5 - p) * 20), 'pattern3_data'];
-  return null;
-}
-function dataAlternation(results) {
-  if (results.length < 4) return null;
-  const alt = countAlternationsTX(results);
-  if (alt >= 8) return [oppTX(results[0]), 28, 'alt_8plus'];
-  if (alt >= 6) return [oppTX(results[0]), 24, 'alt_6_7'];
-  if (alt >= 4) return [oppTX(results[0]), 17, 'alt_4_5'];
-  if (alt >= 3) return [oppTX(results[0]), 11, 'alt_3'];
-  return null;
-}
-function dataStreakBreak(results) {
-  const n = results.length;
-  if (n < 25) return null;
-  const streak = countStreakTX(results);
-  if (streak < 3) return null;
-  const current = results[0];
-  let breaks = 0, totals = 0, i = 0;
-  while (i < n - 1) {
-    let j = i, cnt = 1;
-    while (j + 1 < n && results[j] === results[j + 1]) { cnt++; j++; }
-    if (cnt >= streak && results[i] === current) { totals++; if (j + 1 < n && results[j + 1] !== current) breaks++; }
-    i = j + 1;
-  }
-  if (totals < 4) return null;
-  const pBreak = (breaks + 1) / (totals + 2);
-  if (pBreak >= 0.65) return [oppTX(current), Math.min(18, 10 + (pBreak - 0.5) * 20), 'streak_break_data'];
-  if (pBreak <= 0.35) return [current, Math.min(15, 10 + (0.5 - pBreak) * 15), 'streak_continue_data'];
-  return null;
-}
-function dataBayesRatio(results) {
-  const n = results.length;
-  if (n < 15) return null;
-  const win = results.slice(0, Math.min(30, n));
-  const tai = win.filter(x => x === 'Tài').length;
-  const alpha = 10 + tai, beta = 10 + (win.length - tai);
-  const pTai = alpha / (alpha + beta);
-  const std = Math.sqrt((alpha * beta) / ((alpha + beta) ** 2 * (alpha + beta + 1)));
-  const z = std ? Math.abs((pTai - 0.5) / std) : 0;
-  if (z < 1.5) return null;
-  return [pTai > 0.5 ? 'Tài' : 'Xỉu', Math.min(16, 9 + z * 2), 'bayes_data'];
-}
-function dataTilt(results) {
-  const n = results.length;
-  if (n < 12) return null;
-  for (const [w, hi, lo, wgt] of [[8, 7, 1, 15], [12, 10, 2, 13]]) {
-    if (n < w) continue;
-    const tc = results.slice(0, w).filter(x => x === 'Tài').length;
-    if (tc >= hi) return ['Xỉu', wgt, `tilt_tai_${w}`];
-    if (tc <= lo) return ['Tài', wgt, `tilt_xiu_${w}`];
-  }
-  return null;
-}
-
-function analyzeFullBridge(results) {
-  if (results.length < 3) return [];
-  const fns = [
-    algoMd5BitAnalysis, algoMd5Ngram, algoMd5Hamming, algoMd5DeltaChain,
-    algoMd5HexDigit, algoMd5SumMod, algoHashDeepLookup, algo5pAlternation,
-    algoTrendBreak, algoBreakRhythm, dataMarkov2, dataPattern3,
-    dataAlternation, dataStreakBreak, dataBayesRatio, dataTilt,
-  ];
-  const signals = [];
-  for (const fn of fns) {
-    try { const s = fn(results); if (s) signals.push(s); } catch (_) {}
-  }
-  return signals;
-}
-
-function fullBridgePredictAdaptive(results) {
-  const n = results.length;
-  if (n === 0) return ['Tài', 50, []];
-  if (n === 1) return [oppTX(results[0]), 52, []];
-  if (n === 2) return [results[0] === results[1] ? oppTX(results[0]) : results[1], results[0] === results[1] ? 55 : 52, []];
-
-  const stats = new Map();
-  const replayCount = Math.min(REPLAY_N_MD5, n - 3);
-  for (let j = 0; j < replayCount; j++) {
-    const history = results.slice(j + 1), actual = results[j];
-    const decay = Math.exp(-j / Math.max(replayCount / 2.0, 1.0));
-    for (const [predSig, , name] of analyzeFullBridge(history)) {
-      if (!stats.has(name)) stats.set(name, { wins: 0, total: 0 });
-      const st = stats.get(name);
-      st.total += decay;
-      if (predSig === actual) st.wins += decay;
-    }
-  }
-  const signals = analyzeFullBridge(results);
-  if (!signals.length) return [results[0], 52, []];
-  const regime = regimeTX(results);
-  let st = 0, sx = 0;
-  const detail = [];
-  for (const [predSig, weight, name] of signals) {
-    const s = stats.get(name) || { wins: 0, total: 0 };
-    const acc = s.total >= 3 ? (s.wins + 1.0) / (s.total + 2.0) : 0.5;
-    let mult = 0.4 + Math.max(0, Math.min(1.9, (acc - 0.3) * 3.0));
-    if (regime === 'streak' && name.includes('break')) mult *= 1.10;
-    else if (regime === 'alternation' && (name.includes('alt') || name.includes('5p'))) mult *= 1.15;
-    if (name.includes('trend_') || name.includes('rhythm_')) mult *= 1.12;
-    if (name.includes('md5_')) mult *= 1.08;
-    const adj = weight * mult;
-    if (predSig === 'Tài') st += adj; else sx += adj;
-    detail.push({ name, pred: predSig, base_weight: weight, accuracy: Math.round(acc * 1000) / 1000, adjusted_weight: Math.round(adj * 100) / 100 });
-  }
-  const total = st + sx;
-  if (total === 0) return [results[0], 50, detail];
-  let pred, ratio;
-  if (st > sx) { pred = 'Tài'; ratio = st / total; }
-  else if (sx > st) { pred = 'Xỉu'; ratio = sx / total; }
-  else return [oppTX(results[0]), 50, detail];
-  let conf = 50 + (ratio - 0.5) * 100;
-  const cap = Math.min(1, total / 50);
-  conf = conf * cap + 50 * (1 - cap);
-  if (ratio >= 0.72) conf += 5;
-  if (signals.length < 3) conf -= 5;
-  return [pred, Math.round(clamp(conf, 50, MAX_CONFIDENCE_MD5)), detail];
-}
-
-function applyRecoveryMD5(basePred, conf, lossStreak, results) {
-  if (lossStreak < 1) return [basePred, conf, false, null];
-  const regime = results ? regimeTX(results) : 'balanced';
-  if (lossStreak === 1) return [basePred, Math.max(50, conf - (regime === 'alternation' ? 3 : 5)), false, regime === 'alternation' ? 'hold_alt' : 'soft_hold'];
-  if (lossStreak === 2) {
-    const tr = results ? algoTrendBreak(results) : null;
-    const rh = results ? algoBreakRhythm(results) : null;
-    if (regime === 'alternation') return [basePred, Math.max(55, conf - 3), false, 'hold_alt_2'];
-    if (regime === 'streak') return [oppTX(basePred), Math.min(MAX_CONFIDENCE_MD5, Math.max(conf, 75)), true, 'flip_streak_2'];
-    if (tr && tr[0] === oppTX(basePred)) return [oppTX(basePred), Math.min(MAX_CONFIDENCE_MD5, Math.max(conf, 74)), true, 'flip_trend_2'];
-    if (rh && rh[0] === oppTX(basePred)) return [oppTX(basePred), Math.min(MAX_CONFIDENCE_MD5, Math.max(conf, 73)), true, 'flip_rhythm_2'];
-    return [oppTX(basePred), Math.min(MAX_CONFIDENCE_MD5, Math.max(conf, 72)), true, 'flip_2'];
-  }
-  if (lossStreak === 3) {
-    if (regime === 'alternation') return results && results.length >= 3 ? [results[0], Math.min(MAX_CONFIDENCE_MD5, Math.max(conf, 72)), false, 'follow_3'] : [basePred, Math.max(55, conf - 5), false, 'hold_alt_3'];
-    return [oppTX(basePred), Math.min(MAX_CONFIDENCE_MD5, conf + 12), true, 'flip_3_strong'];
-  }
-  if (lossStreak >= 5) return [oppTX(basePred), Math.min(MAX_CONFIDENCE_MD5, conf + 15), true, 'flip_5plus'];
-  return [oppTX(basePred), Math.min(MAX_CONFIDENCE_MD5, conf + 13), true, 'flip_4'];
-}
-
-class Md5MinhPredictor {
-  constructor() { this.selfLearning = new SelfLearning(); }
-  getPrediction(recordsSorted, doiSoat) {
-    if (!recordsSorted || recordsSorted.length < 10) return null;
-    const valid = recordsSorted.map(r => ({ phien: r.phien, result: r.tx === TAI ? 'Tài' : 'Xỉu', dice: [r.d1, r.d2, r.d3] }));
-    learnHashDeepFromHistory(valid);
-    const resultsNewestFirst = recordsSorted.slice().reverse().map(r => r.tx === TAI ? 'Tài' : 'Xỉu');
-    const [basePred, baseConf, detail] = fullBridgePredictAdaptive(resultsNewestFirst);
-
-    let lossStreak = 0;
-    for (const item of (doiSoat || [])) {
-      if (!item.dung) lossStreak++;
-      else break;
-    }
-    const [recPred, recConf, flipped, recoveryReason] = applyRecoveryMD5(basePred, baseConf, lossStreak, resultsNewestFirst);
-    const finalPredTx = this.selfLearning.applyReverse(recPred === 'Tài' ? 'tài' : 'xỉu');
-    const finalConf = this.selfLearning.getConfidenceAdjustment(recConf);
-
-    return {
-      prediction: finalPredTx,
-      confidence: finalConf,
-      usedAlgo: recoveryReason ? `tt_minh_10g2:${recoveryReason}` : 'tt_minh_10g2',
-      reverseMode: this.selfLearning.reverseMode,
-      cheatDetected: flipped,
-      cheatProbability: lossStreak / 10,
-      signalsCount: detail.length,
-    };
-  }
-}
-
-
-*/
-
+/* Predictor store per table (giữ state self-learning qua các request) */
 const predictorStore = { md5: null, hu: null };
 function getPredictor(tableId) {
-  if (!predictorStore[tableId]) {
-    predictorStore[tableId] = new Lc79Predictor(tableId);
-  }
+  if (!predictorStore[tableId]) predictorStore[tableId] = new Predictor(tableId);
   return predictorStore[tableId];
 }
 
@@ -1121,13 +705,14 @@ function settlePending(tbl) {
   mem.doiSoat = mem.doiSoat.slice(0, DOI_SOAT_MAX);
   mem.pending.ket_qua_tx = actualTx; mem.pending.icon = record.icon; mem.pending.trang_thai = record.trang_thai;
 
+  // Cập nhật SelfLearning cho predictor tương ứng
   const predictor = getPredictor(tbl.id);
-  if (predictor && predictor.selfLearning) {
-    predictor.selfLearning.recordResult(mem.pending.du_doan_tx === 'T' ? 'tài' : 'xỉu', latest.tx);
+  if (predictor) {
+    predictor.selfLearning.recordResult(mem.pending.du_doan, latest.tx);
   }
 }
 
-/* ============ UI / ADMIN (giữ nguyên) ============ */
+/* ============ UI / ADMIN (giữ nguyên từ v10) ============ */
 function diceFacesHtml() {
   const pips = '<div class="pip"></div>'.repeat(9);
   return `<div class="face front face-1">${pips}</div><div class="face right face-2">${pips}</div><div class="face back face-3">${pips}</div><div class="face left face-4">${pips}</div><div class="face top face-5">${pips}</div><div class="face bottom face-6">${pips}</div>`;
@@ -1289,9 +874,6 @@ document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==
 </body>
 </html>`;
 }
-const PIP_UI_MD5 = '<!DOCTYPE html>\n<html lang="vi">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>ZeussS · INFERNO PIP V5</title>\n  <style>\n    * { box-sizing: border-box; margin: 0; padding: 0; }\n    html, body {\n      width: 100%;\n      height: 100%;\n      overflow: hidden;\n      background: #0b060a;\n      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    }\n\n    #game-frame {\n      width: 100vw;\n      height: 100vh;\n      border: none;\n      display: block;\n    }\n\n    /* Nút "=" cố định ở góc màn hình */\n    #menu-toggle {\n      position: fixed;\n      top: 10px;\n      left: 10px;\n      z-index: 10000;\n      width: 28px;\n      height: 28px;\n      border-radius: 6px;\n      border: 1px solid rgba(255, 255, 255, 0.25);\n      background: rgba(16, 10, 14, 0.92);\n      color: #f8fafc;\n      font-size: 14px;\n      font-weight: 900;\n      cursor: pointer;\n      display: flex;\n      align-items: center;\n      justify-content: center;\n      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);\n    }\n    #menu-toggle:hover { filter: brightness(1.2); }\n\n    /* Menu thả ra khi ấn "=" */\n    #quick-menu {\n      display: none;\n      position: fixed;\n      top: 44px;\n      left: 10px;\n      z-index: 10000;\n      flex-direction: column;\n      gap: 4px;\n      width: 138px;\n      padding: 6px;\n      border-radius: 8px;\n      background: rgba(15, 9, 13, 0.96);\n      border: 1px solid rgba(255, 255, 255, 0.18);\n      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.7);\n    }\n    #quick-menu.open { display: flex; }\n    #quick-menu button {\n      border: 1px solid rgba(255, 255, 255, 0.16);\n      background: rgba(255, 255, 255, 0.08);\n      color: #f8fafc;\n      border-radius: 6px;\n      padding: 5px 7px;\n      font-size: 10px;\n      font-weight: 800;\n      text-align: left;\n      cursor: pointer;\n      font-family: inherit;\n    }\n    #quick-menu button:hover { background: rgba(255, 255, 255, 0.18); }\n\n    /* UI INFERNO PIP V5 thu nhỏ gọn, kéo thả toàn bộ khung */\n    #pip-ui {\n      --accent: #ff2d55;\n      --accent-soft: rgba(255, 45, 85, 0.24);\n      --border: rgba(255, 90, 120, 0.6);\n      --glow: 0 0 12px rgba(255, 45, 85, 0.55);\n\n      position: fixed;\n      top: 48px;\n      right: 14px;\n      z-index: 9999;\n      width: 158px;\n      padding: 5px 7px 6px;\n      border-radius: 8px;\n      background: linear-gradient(180deg, rgba(24, 10, 16, 0.96), rgba(11, 6, 10, 0.97));\n      border: 1px solid var(--border);\n      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.75), var(--glow);\n      color: var(--accent);\n      user-select: none;\n      -webkit-user-select: none;\n      touch-action: none;\n      cursor: grab;\n      transform-origin: center center;\n    }\n    #pip-ui:active { cursor: grabbing; }\n\n    /* Khi dự đoán XỈU -> TOÀN BỘ chữ, viền, thanh tỉ lệ chuyển XANH LÁ */\n    #pip-ui.is-xiu {\n      --accent: #22c55e;\n      --accent-soft: rgba(34, 197, 94, 0.24);\n      --border: rgba(34, 197, 94, 0.65);\n      --glow: 0 0 12px rgba(34, 197, 94, 0.55);\n      background: linear-gradient(180deg, rgba(8, 22, 15, 0.96), rgba(6, 13, 10, 0.97));\n    }\n\n    #pip-ui.hidden { display: none; }\n\n    .pip-top-tag {\n      font-size: 7.5px;\n      font-weight: 800;\n      letter-spacing: 0.8px;\n      text-align: right;\n      color: var(--accent);\n      opacity: 0.9;\n      margin-bottom: 2px;\n      pointer-events: none;\n    }\n\n    .pip-bar-line {\n      height: 2px;\n      border-radius: 999px;\n      background: linear-gradient(90deg, #3b82f6, var(--accent));\n      margin-bottom: 5px;\n      pointer-events: none;\n    }\n\n    .pip-header {\n      display: flex;\n      align-items: center;\n      justify-content: space-between;\n      gap: 4px;\n      margin-bottom: 4px;\n      pointer-events: none;\n    }\n\n    .pip-mode {\n      font-size: 8.5px;\n      font-weight: 900;\n      color: #60a5fa;\n      letter-spacing: 0.5px;\n    }\n    #pip-ui.is-xiu .pip-mode { color: var(--accent); }\n\n    .pip-session {\n      font-size: 8.5px;\n      font-weight: 800;\n      padding: 1px 4px;\n      border-radius: 4px;\n      background: rgba(255, 255, 255, 0.06);\n      border: 1px solid var(--border);\n      color: var(--accent);\n    }\n\n    .pip-pick {\n      text-align: center;\n      font-size: 24px;\n      font-weight: 900;\n      letter-spacing: 2px;\n      line-height: 1.1;\n      padding: 6px 0 7px;\n      color: var(--accent);\n      text-shadow: 0 0 14px var(--accent-soft), 0 0 6px var(--accent);\n      pointer-events: none;\n    }\n\n    .pip-rate-head {\n      display: flex;\n      justify-content: space-between;\n      align-items: center;\n      font-size: 8px;\n      font-weight: 800;\n      letter-spacing: 0.3px;\n      color: var(--accent);\n      margin-bottom: 3px;\n      pointer-events: none;\n    }\n\n    .pip-track {\n      width: 100%;\n      height: 4.5px;\n      border-radius: 999px;\n      background: rgba(255, 255, 255, 0.09);\n      overflow: hidden;\n      margin-bottom: 4px;\n      pointer-events: none;\n    }\n    .pip-fill {\n      height: 100%;\n      width: 50%;\n      background: var(--accent);\n      box-shadow: 0 0 8px var(--accent);\n      transition: width 0.3s ease;\n    }\n\n    .pip-status {\n      font-size: 7.5px;\n      font-weight: 800;\n      letter-spacing: 0.4px;\n      color: var(--accent);\n      opacity: 0.9;\n      white-space: nowrap;\n      overflow: hidden;\n      text-overflow: ellipsis;\n      pointer-events: none;\n    }\n  </style>\n</head>\n<body>\n  <iframe id="game-frame" src="https://play.lc79.cool" allow="autoplay; fullscreen"></iframe>\n\n  <button id="menu-toggle" title="Menu UI">=</button>\n  <div id="quick-menu">\n    <button id="act-rotate">↻ Xoay UI (0°/90°/180°/270°)</button>\n    <button id="act-hide">👁 Ẩn / Hiện UI</button>\n    <button id="act-reset">↺ Reset vị trí UI</button>\n  </div>\n\n  <div id="pip-ui" aria-label="INFERNO PIP V5">\n    <div class="pip-top-tag">INFERNO PIP V5</div>\n    <div class="pip-bar-line"></div>\n    <div class="pip-header">\n      <span class="pip-mode">MD5</span>\n      <span class="pip-session" id="pip-session">#---</span>\n    </div>\n    <div class="pip-pick" id="pip-pick">---</div>\n    <div class="pip-rate-head">\n      <span>TỈ LỆ THẮNG</span>\n      <span id="pip-rate">--%</span>\n    </div>\n    <div class="pip-track">\n      <div class="pip-fill" id="pip-fill"></div>\n    </div>\n    <div class="pip-status" id="pip-status">STATUS: CONNECTING</div>\n  </div>\n\n  <script>\n    (() => {\n      const API_URL = "https://xinchaonam2027-loce79.adamzeus28.workers.dev/predict/md5?token=ZEUSS_679c4YDXSgyCXmYgspgz";\n\n      const menuToggle = document.getElementById("menu-toggle");\n      const quickMenu = document.getElementById("quick-menu");\n      const pipUi = document.getElementById("pip-ui");\n\n      const elSession = document.getElementById("pip-session");\n      const elPick = document.getElementById("pip-pick");\n      const elRate = document.getElementById("pip-rate");\n      const elFill = document.getElementById("pip-fill");\n      const elStatus = document.getElementById("pip-status");\n\n      let rotDeg = 0;\n      let isHidden = false;\n\n      function applyTransform() {\n        pipUi.style.transform = `rotate(${rotDeg}deg)`;\n      }\n\n      menuToggle.addEventListener("click", (e) => {\n        e.stopPropagation();\n        quickMenu.classList.toggle("open");\n      });\n      document.addEventListener("click", (e) => {\n        if (!quickMenu.contains(e.target) && e.target !== menuToggle) {\n          quickMenu.classList.remove("open");\n        }\n      });\n\n      document.getElementById("act-rotate").addEventListener("click", () => {\n        rotDeg = (rotDeg + 90) % 360;\n        applyTransform();\n      });\n\n      document.getElementById("act-hide").addEventListener("click", (e) => {\n        isHidden = !isHidden;\n        pipUi.classList.toggle("hidden", isHidden);\n        e.target.textContent = isHidden ? "👁 Hiện UI" : "👁 Ẩn / Hiện UI";\n      });\n\n      document.getElementById("act-reset").addEventListener("click", () => {\n        rotDeg = 0;\n        pipUi.style.left = "auto";\n        pipUi.style.top = "48px";\n        pipUi.style.right = "14px";\n        applyTransform();\n      });\n\n      let dragging = false, dx = 0, dy = 0, activePointerId = null;\n\n      function startDrag(clientX, clientY) {\n        dragging = true;\n        const r = pipUi.getBoundingClientRect();\n        dx = clientX - r.left;\n        dy = clientY - r.top;\n        pipUi.style.left = `${r.left}px`;\n        pipUi.style.top = `${r.top}px`;\n        pipUi.style.right = "auto";\n      }\n\n      function moveDrag(clientX, clientY) {\n        if (!dragging) return;\n        const r = pipUi.getBoundingClientRect();\n        const maxX = window.innerWidth - r.width - 6;\n        const maxY = window.innerHeight - r.height - 6;\n        const nextLeft = Math.min(Math.max(6, clientX - dx), Math.max(6, maxX));\n        const nextTop = Math.min(Math.max(6, clientY - dy), Math.max(6, maxY));\n        pipUi.style.left = `${nextLeft}px`;\n        pipUi.style.top = `${nextTop}px`;\n      }\n\n      function endDrag() {\n        dragging = false;\n        activePointerId = null;\n      }\n\n      if (window.PointerEvent) {\n        pipUi.addEventListener("pointerdown", (e) => {\n          if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;\n          activePointerId = e.pointerId;\n          try { pipUi.setPointerCapture(e.pointerId); } catch (_) {}\n          startDrag(e.clientX, e.clientY);\n          e.preventDefault();\n        });\n        pipUi.addEventListener("pointermove", (e) => {\n          if (!dragging || e.pointerId !== activePointerId) return;\n          moveDrag(e.clientX, e.clientY);\n        });\n        pipUi.addEventListener("pointerup", endDrag);\n        pipUi.addEventListener("pointercancel", endDrag);\n      } else {\n        pipUi.addEventListener("mousedown", (e) => {\n          if (e.button !== 0) return;\n          startDrag(e.clientX, e.clientY);\n          e.preventDefault();\n        });\n        window.addEventListener("mousemove", (e) => moveDrag(e.clientX, e.clientY));\n        window.addEventListener("mouseup", endDrag);\n        pipUi.addEventListener("touchstart", (e) => {\n          const t = e.touches[0];\n          if (t) startDrag(t.clientX, t.clientY);\n        }, { passive: false });\n        window.addEventListener("touchmove", (e) => {\n          if (!dragging) return;\n          const t = e.touches[0];\n          if (t) {\n            e.preventDefault();\n            moveDrag(t.clientX, t.clientY);\n          }\n        }, { passive: false });\n        window.addEventListener("touchend", endDrag);\n      }\n\n      function pickVal(obj, keys, depth = 0) {\n        if (!obj || typeof obj !== "object" || depth > 4) return undefined;\n        for (const k of keys) {\n          if (obj[k] !== undefined && obj[k] !== null && obj[k] !== "") return obj[k];\n        }\n        for (const v of Object.values(obj)) {\n          if (v && typeof v === "object") {\n            const found = pickVal(v, keys, depth + 1);\n            if (found !== undefined) return found;\n          }\n        }\n        return undefined;\n      }\n\n      function nextSession(raw) {\n        if (raw === undefined || raw === null || raw === "---") return "---";\n        const s = String(raw).trim();\n        if (/^\\d+$/.test(s)) return (BigInt(s) + 1n).toString();\n        const m = s.match(/^(.*?)(\\d+)$/);\n        return m ? m[1] + (BigInt(m[2]) + 1n).toString() : s;\n      }\n\n      function parseApi(rawText) {\n        let data;\n        try { data = JSON.parse(rawText); } catch (_) {\n          const ms = rawText.match(/(?:phiên|session|round|issue)[#:\\s-]*([A-Za-z0-9_-]+)/i);\n          const mp = rawText.match(/\\b(tài|tai|xỉu|xiu)\\b/i);\n          const mc = rawText.match(/(\\d{1,3}(?:\\.\\d+)?)\\s*%/);\n          return {\n            phien: nextSession(ms ? ms[1] : "---"),\n            pick: mp ? (/tài|tai/i.test(mp[1]) ? "TÀI" : "XỈU") : "---",\n            rate: mc ? parseFloat(mc[1]) : null,\n          };\n        }\n\n        const nextS = pickVal(data, ["next_phien", "next_session", "next_round", "phien_tiep", "phien_sau"]);\n        const baseS = pickVal(data, ["phien", "session", "round", "issue", "id", "turn", "game_id"]);\n        const phien = nextS !== undefined ? String(nextS) : nextSession(baseS ?? "---");\n\n        const rawPick = String(pickVal(data, [\n          "du_doan", "dudoan", "prediction", "pick", "ket_qua", "ketqua", "result", "cmd", "chot"\n        ]) ?? "").toUpperCase();\n\n        let pick = "---";\n        if (rawPick.includes("TÀI") || rawPick.includes("TAI") || rawPick === "T") pick = "TÀI";\n        else if (rawPick.includes("XỈU") || rawPick.includes("XIU") || rawPick === "X") pick = "XỈU";\n        else if (rawPick) pick = rawPick;\n\n        let rate = pickVal(data, ["tin_cay", "tincay", "confidence", "accuracy", "rate", "percent", "ty_le"]);\n        if (typeof rate === "number" && rate > 0 && rate <= 1) rate = rate * 100;\n        const numRate = rate !== undefined ? parseFloat(String(rate).replace(/%$/, "")) : null;\n\n        return { phien, pick, rate: Number.isFinite(numRate) ? numRate : null };\n      }\n\n      let busy = false;\n      async function poll() {\n        if (busy) return;\n        busy = true;\n        try {\n          const sep = API_URL.includes("?") ? "&" : "?";\n          const res = await fetch(`${API_URL}${sep}_t=${Date.now()}`, { cache: "no-store", mode: "cors" });\n          if (!res.ok) throw new Error(`HTTP ${res.status}`);\n          const { phien, pick, rate } = parseApi(await res.text());\n\n          elSession.textContent = `#${phien}`;\n          elPick.textContent = pick;\n          pipUi.classList.toggle("is-xiu", pick === "XỈU");\n\n          if (rate !== null) {\n            const clamped = Math.max(0, Math.min(100, rate));\n            elRate.textContent = `${clamped.toFixed(1)}%`;\n            elFill.style.width = `${clamped}%`;\n          } else {\n            elRate.textContent = "--%";\n            elFill.style.width = "0%";\n          }\n          elStatus.textContent = "STATUS: ACTIVE";\n        } catch (err) {\n          elStatus.textContent = `STATUS: ${err.message.toUpperCase()}`;\n        } finally {\n          busy = false;\n        }\n      }\n\n      poll();\n      setInterval(poll, 4000);\n    })();\n  </script>\n</body>\n</html>';
-const PIP_UI_HU = '<!DOCTYPE html>\n<html lang="vi">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>ZeussS · INFERNO PIP V5</title>\n  <style>\n    * { box-sizing: border-box; margin: 0; padding: 0; }\n    html, body {\n      width: 100%;\n      height: 100%;\n      overflow: hidden;\n      background: #0b060a;\n      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n    }\n\n    #game-frame {\n      width: 100vw;\n      height: 100vh;\n      border: none;\n      display: block;\n    }\n\n    /* Nút "=" cố định ở góc màn hình */\n    #menu-toggle {\n      position: fixed;\n      top: 10px;\n      left: 10px;\n      z-index: 10000;\n      width: 28px;\n      height: 28px;\n      border-radius: 6px;\n      border: 1px solid rgba(255, 255, 255, 0.25);\n      background: rgba(16, 10, 14, 0.92);\n      color: #f8fafc;\n      font-size: 14px;\n      font-weight: 900;\n      cursor: pointer;\n      display: flex;\n      align-items: center;\n      justify-content: center;\n      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);\n    }\n    #menu-toggle:hover { filter: brightness(1.2); }\n\n    /* Menu thả ra khi ấn "=" */\n    #quick-menu {\n      display: none;\n      position: fixed;\n      top: 44px;\n      left: 10px;\n      z-index: 10000;\n      flex-direction: column;\n      gap: 4px;\n      width: 138px;\n      padding: 6px;\n      border-radius: 8px;\n      background: rgba(15, 9, 13, 0.96);\n      border: 1px solid rgba(255, 255, 255, 0.18);\n      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.7);\n    }\n    #quick-menu.open { display: flex; }\n    #quick-menu button {\n      border: 1px solid rgba(255, 255, 255, 0.16);\n      background: rgba(255, 255, 255, 0.08);\n      color: #f8fafc;\n      border-radius: 6px;\n      padding: 5px 7px;\n      font-size: 10px;\n      font-weight: 800;\n      text-align: left;\n      cursor: pointer;\n      font-family: inherit;\n    }\n    #quick-menu button:hover { background: rgba(255, 255, 255, 0.18); }\n\n    /* UI INFERNO PIP V5 thu nhỏ gọn, kéo thả toàn bộ khung */\n    #pip-ui {\n      --accent: #ff2d55;\n      --accent-soft: rgba(255, 45, 85, 0.24);\n      --border: rgba(255, 90, 120, 0.6);\n      --glow: 0 0 12px rgba(255, 45, 85, 0.55);\n\n      position: fixed;\n      top: 48px;\n      right: 14px;\n      z-index: 9999;\n      width: 158px;\n      padding: 5px 7px 6px;\n      border-radius: 8px;\n      background: linear-gradient(180deg, rgba(24, 10, 16, 0.96), rgba(11, 6, 10, 0.97));\n      border: 1px solid var(--border);\n      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.75), var(--glow);\n      color: var(--accent);\n      user-select: none;\n      -webkit-user-select: none;\n      touch-action: none;\n      cursor: grab;\n      transform-origin: center center;\n    }\n    #pip-ui:active { cursor: grabbing; }\n\n    /* Khi dự đoán XỈU -> TOÀN BỘ chữ, viền, thanh tỉ lệ chuyển XANH LÁ */\n    #pip-ui.is-xiu {\n      --accent: #22c55e;\n      --accent-soft: rgba(34, 197, 94, 0.24);\n      --border: rgba(34, 197, 94, 0.65);\n      --glow: 0 0 12px rgba(34, 197, 94, 0.55);\n      background: linear-gradient(180deg, rgba(8, 22, 15, 0.96), rgba(6, 13, 10, 0.97));\n    }\n\n    #pip-ui.hidden { display: none; }\n\n    .pip-top-tag {\n      font-size: 7.5px;\n      font-weight: 800;\n      letter-spacing: 0.8px;\n      text-align: right;\n      color: var(--accent);\n      opacity: 0.9;\n      margin-bottom: 2px;\n      pointer-events: none;\n    }\n\n    .pip-bar-line {\n      height: 2px;\n      border-radius: 999px;\n      background: linear-gradient(90deg, #3b82f6, var(--accent));\n      margin-bottom: 5px;\n      pointer-events: none;\n    }\n\n    .pip-header {\n      display: flex;\n      align-items: center;\n      justify-content: space-between;\n      gap: 4px;\n      margin-bottom: 4px;\n      pointer-events: none;\n    }\n\n    .pip-mode {\n      font-size: 8.5px;\n      font-weight: 900;\n      color: #60a5fa;\n      letter-spacing: 0.5px;\n    }\n    #pip-ui.is-xiu .pip-mode { color: var(--accent); }\n\n    .pip-session {\n      font-size: 8.5px;\n      font-weight: 800;\n      padding: 1px 4px;\n      border-radius: 4px;\n      background: rgba(255, 255, 255, 0.06);\n      border: 1px solid var(--border);\n      color: var(--accent);\n    }\n\n    .pip-pick {\n      text-align: center;\n      font-size: 24px;\n      font-weight: 900;\n      letter-spacing: 2px;\n      line-height: 1.1;\n      padding: 6px 0 7px;\n      color: var(--accent);\n      text-shadow: 0 0 14px var(--accent-soft), 0 0 6px var(--accent);\n      pointer-events: none;\n    }\n\n    .pip-rate-head {\n      display: flex;\n      justify-content: space-between;\n      align-items: center;\n      font-size: 8px;\n      font-weight: 800;\n      letter-spacing: 0.3px;\n      color: var(--accent);\n      margin-bottom: 3px;\n      pointer-events: none;\n    }\n\n    .pip-track {\n      width: 100%;\n      height: 4.5px;\n      border-radius: 999px;\n      background: rgba(255, 255, 255, 0.09);\n      overflow: hidden;\n      margin-bottom: 4px;\n      pointer-events: none;\n    }\n    .pip-fill {\n      height: 100%;\n      width: 50%;\n      background: var(--accent);\n      box-shadow: 0 0 8px var(--accent);\n      transition: width 0.3s ease;\n    }\n\n    .pip-status {\n      font-size: 7.5px;\n      font-weight: 800;\n      letter-spacing: 0.4px;\n      color: var(--accent);\n      opacity: 0.9;\n      white-space: nowrap;\n      overflow: hidden;\n      text-overflow: ellipsis;\n      pointer-events: none;\n    }\n  </style>\n</head>\n<body>\n  <iframe id="game-frame" src="https://play.lc79.cool" allow="autoplay; fullscreen"></iframe>\n\n  <button id="menu-toggle" title="Menu UI">=</button>\n  <div id="quick-menu">\n    <button id="act-rotate">↻ Xoay UI (0°/90°/180°/270°)</button>\n    <button id="act-hide">👁 Ẩn / Hiện UI</button>\n    <button id="act-reset">↺ Reset vị trí UI</button>\n  </div>\n\n  <div id="pip-ui" aria-label="INFERNO PIP V5">\n    <div class="pip-top-tag">INFERNO PIP V5</div>\n    <div class="pip-bar-line"></div>\n    <div class="pip-header">\n      <span class="pip-mode">HU</span>\n      <span class="pip-session" id="pip-session">#---</span>\n    </div>\n    <div class="pip-pick" id="pip-pick">---</div>\n    <div class="pip-rate-head">\n      <span>TỈ LỆ THẮNG</span>\n      <span id="pip-rate">--%</span>\n    </div>\n    <div class="pip-track">\n      <div class="pip-fill" id="pip-fill"></div>\n    </div>\n    <div class="pip-status" id="pip-status">STATUS: CONNECTING</div>\n  </div>\n\n  <script>\n    (() => {\n      const API_URL = "https://xinchaonam2027-loce79.adamzeus28.workers.dev/predict/hu?token=ZEUSS_J7kKLqf5KuM8vUTb9uEh";\n\n      const menuToggle = document.getElementById("menu-toggle");\n      const quickMenu = document.getElementById("quick-menu");\n      const pipUi = document.getElementById("pip-ui");\n\n      const elSession = document.getElementById("pip-session");\n      const elPick = document.getElementById("pip-pick");\n      const elRate = document.getElementById("pip-rate");\n      const elFill = document.getElementById("pip-fill");\n      const elStatus = document.getElementById("pip-status");\n\n      let rotDeg = 0;\n      let isHidden = false;\n\n      function applyTransform() {\n        pipUi.style.transform = `rotate(${rotDeg}deg)`;\n      }\n\n      menuToggle.addEventListener("click", (e) => {\n        e.stopPropagation();\n        quickMenu.classList.toggle("open");\n      });\n      document.addEventListener("click", (e) => {\n        if (!quickMenu.contains(e.target) && e.target !== menuToggle) {\n          quickMenu.classList.remove("open");\n        }\n      });\n\n      document.getElementById("act-rotate").addEventListener("click", () => {\n        rotDeg = (rotDeg + 90) % 360;\n        applyTransform();\n      });\n\n      document.getElementById("act-hide").addEventListener("click", (e) => {\n        isHidden = !isHidden;\n        pipUi.classList.toggle("hidden", isHidden);\n        e.target.textContent = isHidden ? "👁 Hiện UI" : "👁 Ẩn / Hiện UI";\n      });\n\n      document.getElementById("act-reset").addEventListener("click", () => {\n        rotDeg = 0;\n        pipUi.style.left = "auto";\n        pipUi.style.top = "48px";\n        pipUi.style.right = "14px";\n        applyTransform();\n      });\n\n      let dragging = false, dx = 0, dy = 0, activePointerId = null;\n\n      function startDrag(clientX, clientY) {\n        dragging = true;\n        const r = pipUi.getBoundingClientRect();\n        dx = clientX - r.left;\n        dy = clientY - r.top;\n        pipUi.style.left = `${r.left}px`;\n        pipUi.style.top = `${r.top}px`;\n        pipUi.style.right = "auto";\n      }\n\n      function moveDrag(clientX, clientY) {\n        if (!dragging) return;\n        const r = pipUi.getBoundingClientRect();\n        const maxX = window.innerWidth - r.width - 6;\n        const maxY = window.innerHeight - r.height - 6;\n        const nextLeft = Math.min(Math.max(6, clientX - dx), Math.max(6, maxX));\n        const nextTop = Math.min(Math.max(6, clientY - dy), Math.max(6, maxY));\n        pipUi.style.left = `${nextLeft}px`;\n        pipUi.style.top = `${nextTop}px`;\n      }\n\n      function endDrag() {\n        dragging = false;\n        activePointerId = null;\n      }\n\n      if (window.PointerEvent) {\n        pipUi.addEventListener("pointerdown", (e) => {\n          if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;\n          activePointerId = e.pointerId;\n          try { pipUi.setPointerCapture(e.pointerId); } catch (_) {}\n          startDrag(e.clientX, e.clientY);\n          e.preventDefault();\n        });\n        pipUi.addEventListener("pointermove", (e) => {\n          if (!dragging || e.pointerId !== activePointerId) return;\n          moveDrag(e.clientX, e.clientY);\n        });\n        pipUi.addEventListener("pointerup", endDrag);\n        pipUi.addEventListener("pointercancel", endDrag);\n      } else {\n        pipUi.addEventListener("mousedown", (e) => {\n          if (e.button !== 0) return;\n          startDrag(e.clientX, e.clientY);\n          e.preventDefault();\n        });\n        window.addEventListener("mousemove", (e) => moveDrag(e.clientX, e.clientY));\n        window.addEventListener("mouseup", endDrag);\n        pipUi.addEventListener("touchstart", (e) => {\n          const t = e.touches[0];\n          if (t) startDrag(t.clientX, t.clientY);\n        }, { passive: false });\n        window.addEventListener("touchmove", (e) => {\n          if (!dragging) return;\n          const t = e.touches[0];\n          if (t) {\n            e.preventDefault();\n            moveDrag(t.clientX, t.clientY);\n          }\n        }, { passive: false });\n        window.addEventListener("touchend", endDrag);\n      }\n\n      function pickVal(obj, keys, depth = 0) {\n        if (!obj || typeof obj !== "object" || depth > 4) return undefined;\n        for (const k of keys) {\n          if (obj[k] !== undefined && obj[k] !== null && obj[k] !== "") return obj[k];\n        }\n        for (const v of Object.values(obj)) {\n          if (v && typeof v === "object") {\n            const found = pickVal(v, keys, depth + 1);\n            if (found !== undefined) return found;\n          }\n        }\n        return undefined;\n      }\n\n      function nextSession(raw) {\n        if (raw === undefined || raw === null || raw === "---") return "---";\n        const s = String(raw).trim();\n        if (/^\\d+$/.test(s)) return (BigInt(s) + 1n).toString();\n        const m = s.match(/^(.*?)(\\d+)$/);\n        return m ? m[1] + (BigInt(m[2]) + 1n).toString() : s;\n      }\n\n      function parseApi(rawText) {\n        let data;\n        try { data = JSON.parse(rawText); } catch (_) {\n          const ms = rawText.match(/(?:phiên|session|round|issue)[#:\\s-]*([A-Za-z0-9_-]+)/i);\n          const mp = rawText.match(/\\b(tài|tai|xỉu|xiu)\\b/i);\n          const mc = rawText.match(/(\\d{1,3}(?:\\.\\d+)?)\\s*%/);\n          return {\n            phien: nextSession(ms ? ms[1] : "---"),\n            pick: mp ? (/tài|tai/i.test(mp[1]) ? "TÀI" : "XỈU") : "---",\n            rate: mc ? parseFloat(mc[1]) : null,\n          };\n        }\n\n        const nextS = pickVal(data, ["next_phien", "next_session", "next_round", "phien_tiep", "phien_sau"]);\n        const baseS = pickVal(data, ["phien", "session", "round", "issue", "id", "turn", "game_id"]);\n        const phien = nextS !== undefined ? String(nextS) : nextSession(baseS ?? "---");\n\n        const rawPick = String(pickVal(data, [\n          "du_doan", "dudoan", "prediction", "pick", "ket_qua", "ketqua", "result", "cmd", "chot"\n        ]) ?? "").toUpperCase();\n\n        let pick = "---";\n        if (rawPick.includes("TÀI") || rawPick.includes("TAI") || rawPick === "T") pick = "TÀI";\n        else if (rawPick.includes("XỈU") || rawPick.includes("XIU") || rawPick === "X") pick = "XỈU";\n        else if (rawPick) pick = rawPick;\n\n        let rate = pickVal(data, ["tin_cay", "tincay", "confidence", "accuracy", "rate", "percent", "ty_le"]);\n        if (typeof rate === "number" && rate > 0 && rate <= 1) rate = rate * 100;\n        const numRate = rate !== undefined ? parseFloat(String(rate).replace(/%$/, "")) : null;\n\n        return { phien, pick, rate: Number.isFinite(numRate) ? numRate : null };\n      }\n\n      let busy = false;\n      async function poll() {\n        if (busy) return;\n        busy = true;\n        try {\n          const sep = API_URL.includes("?") ? "&" : "?";\n          const res = await fetch(`${API_URL}${sep}_t=${Date.now()}`, { cache: "no-store", mode: "cors" });\n          if (!res.ok) throw new Error(`HTTP ${res.status}`);\n          const { phien, pick, rate } = parseApi(await res.text());\n\n          elSession.textContent = `#${phien}`;\n          elPick.textContent = pick;\n          pipUi.classList.toggle("is-xiu", pick === "XỈU");\n\n          if (rate !== null) {\n            const clamped = Math.max(0, Math.min(100, rate));\n            elRate.textContent = `${clamped.toFixed(1)}%`;\n            elFill.style.width = `${clamped}%`;\n          } else {\n            elRate.textContent = "--%";\n            elFill.style.width = "0%";\n          }\n          elStatus.textContent = "STATUS: ACTIVE";\n        } catch (err) {\n          elStatus.textContent = `STATUS: ${err.message.toUpperCase()}`;\n        } finally {\n          busy = false;\n        }\n      }\n\n      poll();\n      setInterval(poll, 4000);\n    })();\n  </script>\n</body>\n</html>';
-function buildPipUIHtml(mode) { return mode === 'hu' ? PIP_UI_HU : PIP_UI_MD5; }
 function adminHtml() {
   return `<!DOCTYPE html>
 <html lang="vi"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ZEUSS LC79 · Admin Gate</title>
@@ -1404,9 +986,8 @@ async function createToken(){
   const data = await res.json();
   const out = document.getElementById('out'); out.style.display = 'block';
   if (!data.ok) { out.innerHTML = '<span style="color:#ff5f5f">LỖI: ' + (data.error || 'unknown') + '</span>'; return; }
-  if (!data.kv_bound) { out.innerHTML = '<div style="color:#fbbf24;margin-bottom:6px">⚠️ CẢNH BÁO: Chưa bind KV (TX_KV / KEYS_KV / ZEUSS_KV)! Token sẽ mất khi Worker đổi instance.</div>'; } else { out.innerHTML = ''; }
   const t = encodeURIComponent(data.token);
-  out.innerHTML += '<div>TOKEN: <code>' + data.token + '</code> · SCOPE: <code>' + scope + '</code></div>' +
+  out.innerHTML = '<div>TOKEN: <code>' + data.token + '</code> · SCOPE: <code>' + scope + '</code></div>' +
     '<div>UI VINHVIEN: <code>' + origin + '/ui/vinhvien?token=' + t + '</code></div>' +
     '<div>UI MD5: <code>' + origin + '/ui/md5?token=' + t + '</code></div>' +
     '<div>UI HŨ: <code>' + origin + '/ui/hu?token=' + t + '</code></div>' +
@@ -1467,14 +1048,16 @@ async function handlePredict(tbl, env, ctx, force) {
   settlePending(tbl);
 
   const latest = mem.history[0] || null;
-  const recordsSorted = mem.history.slice().reverse();
+  const recordsSorted = mem.history.slice().reverse(); // cũ → mới
   const n = recordsSorted.length;
   if (n < 10) return json({ success: false, error: 'du lieu qua it (<10 phien)', table: tbl.id, n }, 503);
 
+  // Gọi Predictor
   const predictor = getPredictor(tbl.id);
   const pred = predictor.getPrediction(recordsSorted);
   if (!pred) return json({ success: false, error: 'khong the du doan', table: tbl.id }, 503);
 
+  // Chuẩn hoá
   const pickTx = pred.prediction === 'tài' ? 'T' : 'X';
   const du_doan = pred.prediction === 'tài' ? 'TÀI' : 'XỈU';
   const du_doan_tx = pickTx;
@@ -1493,7 +1076,7 @@ async function handlePredict(tbl, env, ctx, force) {
   return json({
     success: true,
     table: tbl.id, table_name: tbl.name,
-    algo: tbl.id === 'md5' ? 'dual-ai-lc79-md5' : 'dual-ai-lc79-hu',
+    algo: 'dual-ai-v11-' + tbl.id,
     offline_mode: mem.offlineMode,
     latency_ms: mem.lastLatencyMs,
     phien_next: nextPhien,
@@ -1504,6 +1087,7 @@ async function handlePredict(tbl, env, ctx, force) {
     lichsu_: mem.history.map(x => txShort(x.tx)).join(''),
     du_doan, du_doan_tx, tin_cay: confPct,
     n_input: n,
+    // Chi tiết thuật toán
     algorithm: {
       prediction: pred.prediction,
       confidence: pred.confidence,
@@ -1542,7 +1126,7 @@ export default {
       }
       if (pathname === '/token/zeuss/lc79/create' && request.method === 'POST') {
         let body = {}; try { body = await request.json(); } catch (_) {}
-        const newToken = String(body.customToken || '').trim() || genToken('ZEUSS_');
+        const newToken = (body.customToken || '').trim() || genToken('ZEUSS_');
         const now = Date.now();
         const validScopes = ['full_api','predict_hu','predict_md5','ui_md5','ui_hu','ui_vinhvien','full_predict','full_ui'];
         const scope = validScopes.includes(body.scope) ? body.scope : 'full_api';
@@ -1554,8 +1138,8 @@ export default {
           lastUsedAt: 0, revoked: false,
         };
         tokenState.tokens[newToken] = rec; tokenState.dirty = true;
-        const kvSaved = await flushTokens(env, true);
-        return json({ ok: true, token: newToken, kv_bound: !!getKv(env), kv_saved: kvSaved, record: rec });
+        await flushTokens(env, true);
+        return json({ ok: true, token: newToken, record: rec });
       }
       if (pathname === '/token/zeuss/lc79/delete' && request.method === 'DELETE') {
         const t = (url.searchParams.get('token') || '').trim();
@@ -1575,9 +1159,9 @@ export default {
     if (pathname === '/') {
       return json({ ok: true, owner: '@cskhzeuss9', services: ['md5', 'hu'], message: 'Vui lòng xác minh token để truy cập!' });
     }
-    if (pathname === '/ui/md5') return html(buildPipUIHtml('md5'));
-    if (pathname === '/ui/hu')  return html(buildPipUIHtml('hu'));
-    if (pathname === '/ui/vinhvien') return html(buildPipUIHtml('md5'));
+    if (pathname === '/ui/md5') return html(buildUIHtml(TABLES.md5, false));
+    if (pathname === '/ui/hu')  return html(buildUIHtml(TABLES.hu, false));
+    if (pathname === '/ui/vinhvien') return html(buildUIHtml(TABLES.md5, true));
 
     const force = url.searchParams.get('force') === '1';
     if (pathname === '/predict/md5') return handlePredict(TABLES.md5, env, ctx, force);
@@ -1605,13 +1189,13 @@ export default {
 
     if (pathname === '/health') {
       return json({
-        status: 'ok', algo: 'dual-ai-lc79-both',
+        status: 'ok', algo: 'dual-ai-v11',
         md5: {
           history: memByTable.md5.history.length,
           offline_mode: memByTable.md5.offlineMode,
           latency_ms: memByTable.md5.lastLatencyMs,
           err: memByTable.md5.lastErr,
-          algo: 'dual-ai-lc79-md5',
+          algo: 'dual-ai-v11-md5',
           reverse_mode: predictorStore.md5 ? predictorStore.md5.selfLearning.reverseMode : false,
           win_streak: predictorStore.md5 ? predictorStore.md5.selfLearning.winStreak : 0,
           loss_streak: predictorStore.md5 ? predictorStore.md5.selfLearning.lossStreak : 0,
@@ -1621,7 +1205,7 @@ export default {
           offline_mode: memByTable.hu.offlineMode,
           latency_ms: memByTable.hu.lastLatencyMs,
           err: memByTable.hu.lastErr,
-          algo: 'dual-ai-lc79-hu',
+          algo: 'dual-ai-v11-hu',
           reverse_mode: predictorStore.hu ? predictorStore.hu.selfLearning.reverseMode : false,
           win_streak: predictorStore.hu ? predictorStore.hu.selfLearning.winStreak : 0,
           loss_streak: predictorStore.hu ? predictorStore.hu.selfLearning.lossStreak : 0,
